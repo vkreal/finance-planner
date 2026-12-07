@@ -15,6 +15,17 @@
 //                                it never picks up the live tree's
 //                                installed packages (the two installs
 //                                pin identical versions regardless)
+//
+// One exception, by platform design: the client's actionFields
+// build-time macro ("@hatch/space-sdk/fields") is resolved by Bun's
+// macro loader, which does not consult build plugins — an onResolve
+// seam for it is dead code (verified 2026-12-06). The macro resolves
+// through the root install instead: the vendored copy in CI (the
+// workflow points the root SDK dependency at packaged/vendor/), the
+// live SDK locally. The macro also loads server/src/actions.ts
+// through plain resolution, so the root install is required either
+// way; keep the vendored fields module in step with the SDK the
+// client builds against (see packaged/src/spaceSdkShim.ts).
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
