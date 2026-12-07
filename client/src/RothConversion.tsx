@@ -690,6 +690,14 @@ export function RothConversion({
   const [firstRothYearSpouseState, setFirstRothYearSpouseState] = useState<number | null>(null);
   const [firstDesignatedRothYearPrimaryState, setFirstDesignatedRothYearPrimaryState] = useState<number | null>(null);
   const [firstDesignatedRothYearSpouseState, setFirstDesignatedRothYearSpouseState] = useState<number | null>(null);
+  // HSA owner (core engine review 2026-11-21, S-4): the
+  // saved record's entered owner, held so the client
+  // round-trips it — local pricing and the save payload
+  // carry what the record holds, and an API-set value is
+  // never silently erased by a client save. No UI field
+  // edits it yet; a later UI writes this setter. Null =
+  // not established (the legacy age gate).
+  const [hsaOwnerState, setHsaOwnerState] = useState<"primary" | "spouse" | null>(null);
   const [rothBal, setRothBal] = useState("");
   const [taxableBal, setTaxableBal] = useState("");
   // Exclude-from-plan (EXCLUDE-FROM-PLAN build): an amount of
@@ -1641,6 +1649,7 @@ export function RothConversion({
     convertedAlreadyCents: number | null;
     windowStartAge: number | null;
     windowStopAge: number | null;
+    hsaOwner?: "primary" | "spouse" | null;
     payTaxFrom: "taxable" | "conversion" | null;
     protectMinTaxableCents: number | null;
     preservePretaxCents?: number | null;
@@ -1735,6 +1744,7 @@ export function RothConversion({
     setFirstRothYearSpouseState(src.firstRothYearSpouse ?? null);
     setFirstDesignatedRothYearPrimaryState(src.firstDesignatedRothYearPrimary ?? null);
     setFirstDesignatedRothYearSpouseState(src.firstDesignatedRothYearSpouse ?? null);
+    setHsaOwnerState(src.hsaOwner ?? null);
     setSurvivorOn(src.survivorEnabled ?? false);
     setSurvivorWho(src.survivorWho ?? "primary");
     setSurvivorDeathYear(num(src.survivorDeathYear ?? null));
@@ -2708,6 +2718,10 @@ export function RothConversion({
       // the field's own state, never this payload.
       cashSetAsideCents: parseMoney(cashSetAside),
       hsaCents: parseMoney(hsaBal),
+      // HSA owner (S-4): no UI field enters it yet, so the
+      // payload carries the loaded saved value — an API-set
+      // owner survives every client save.
+      hsaOwner: hsaOwnerState,
       taxableBasisPct: pct(basisPct),
       taxableTiers: tiersFromRows(basisTiers),
       taxableDividendYieldPct: pct(divYieldPct),
@@ -3787,6 +3801,7 @@ export function RothConversion({
       taxableExcludeCents: sc.taxableExcludeCents ?? null,
       cashSetAsideCents: sc.cashSetAsideCents ?? null,
       hsaCents: sc.hsaCents ?? null,
+      hsaOwner: sc.hsaOwner ?? null,
       taxableBasisPct: clampPct(sc.taxableBasisPct ?? null),
       taxableTiers:
         sc.taxableTiers == null
@@ -4611,6 +4626,7 @@ export function RothConversion({
       // entered and the exclusion is inert.
       taxableStart: taxableStartDollars,
       hsaStart: parseDollars(hsaBal) ?? 0,
+      hsaOwner: hsaOwnerState,
       taxableBasisPct: parseNum(basisPct) ?? 100,
       // A blank basis % models no gains on draws (the ?? 100
       // above) and leaves gain harvesting inert — no basis is

@@ -79,8 +79,11 @@ export function expectEnvelope<T>(
   expect(result.adapterVersion).toBe("assistant-api 0.1.0");
   // Review 8: 164 (R8-S2 dividend rejection is the contract change;
   // actions.ts stays 163 — see types.ts). Engine Review C10: 165
-  // (new retirement_dynamic_withdrawal tool).
-  expect(result.apiContractVersion).toBe(165);
+  // (new retirement_dynamic_withdrawal tool). Core engine review
+  // SHOULD/gap batch: 166 — hsaOwner is a required key in the
+  // actions writer payloads, so the actions contract bumped and
+  // the adapter reports 166 to match (see types.ts).
+  expect(result.apiContractVersion).toBe(166);
   expect(result.taxLawYear).toBe(2026);
   return result;
 }

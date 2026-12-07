@@ -33,7 +33,7 @@ describe("C10 — adapter parity for retirement_dynamic_withdrawal", () => {
     }
   }, 300_000);
 
-  test("dispatchTool wires the tool and reports contract 165", async () => {
+  test("dispatchTool wires the tool and reports contract 166", async () => {
     const result = await dispatchTool(
       "retirement_dynamic_withdrawal",
       fictionalScenario({ endAge: 70 }),

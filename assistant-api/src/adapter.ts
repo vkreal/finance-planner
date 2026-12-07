@@ -764,6 +764,7 @@ export function buildRothCompareBase(
     survivorWho: scenario.survivorWho,
     survivorDeathYear: scenario.survivorDeathYear,
     survivorClaimAge: scenario.survivorClaimAge,
+    hsaOwner: scenario.hsaOwner,
     firstRmdDeferralPrimary: scenario.firstRmdDeferralPrimary,
     firstRmdDeferralSpouse: scenario.firstRmdDeferralSpouse,
     rothCents: dollarsToCents(scenario.rothDollars),
@@ -965,6 +966,7 @@ export function buildRothPlanInputs(
     survivorWho: scenario.survivorWho,
     survivorDeathYear: scenario.survivorDeathYear,
     survivorClaimAge: scenario.survivorClaimAge,
+    hsaOwner: scenario.hsaOwner,
     firstRmdDeferralPrimary:
       scenario.firstRmdDeferralPrimary ?? undefined,
     firstRmdDeferralSpouse: scenario.firstRmdDeferralSpouse ?? undefined,

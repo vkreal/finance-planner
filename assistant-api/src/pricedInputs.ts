@@ -164,6 +164,9 @@ const COMPARE_OPTIONAL_INPUTS: string[] = [
   "survivorWho",
   "survivorDeathYear",
   "survivorClaimAge",
+  // HSA owner (S-4): prices in the march (the §223(f)(4)
+  // age gate).
+  "hsaOwner",
   // Engine Review C9, Build 2 (W3): the Roth split +
   // primary-owner composition price in the march (and, for
   // the split, in the work-years roll that feeds it). The
@@ -356,6 +359,7 @@ const FIELD_BLURBS: Record<string, string> = {
   survivorWho: "who dies in the survivor scenario",
   survivorDeathYear: "the calendar year of death in the survivor scenario",
   survivorClaimAge: "the survivor's Social Security claiming age for the enhanced survivor benefit (absent = the simplified max-of-two-benefits rule)",
+  hsaOwner: "whose HSA the pooled balance is, for the pre-65 additional-tax age gate (absent = not established, the primary's age)",
   mcSeed: "the Monte Carlo random seed",
   mcRuns: "the number of Monte Carlo simulations",
   compareAges: "the retirement ages to compare",

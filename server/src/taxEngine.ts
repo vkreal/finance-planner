@@ -64,6 +64,50 @@ import {
 
 export type { FilingStatus };
 
+// HARVEST RESIDUAL SETTLEMENT (core engine review
+// 2026-11-21, S-2): how a harvest tax-delta fixed point's
+// signed residual settles against the debit chain's unpaid
+// remainder. residualDollars = priced delta − assumed
+// (paid-against) delta; chainUnpaidDollars = the part of
+// the assumed delta even the Roth leg could not cover.
+// The year's true unpaid harvest tax is chainUnpaid +
+// residual: the chain paid (assumed − chainUnpaid) against
+// a priced liability of (assumed + residual). Within the
+// iteration's 1¢ tolerance the residual is rounding dust
+// and settles exactly as before (the chain remainder joins
+// unpaid tax, nothing else moves). Beyond it: a positive
+// residual is underpaid priced tax and joins unpaid tax in
+// full; a negative residual first offsets the chain
+// remainder and any excess is an overpayment refunded into
+// Taxable at 100% basis, like the harvest-credit inflow.
+// Pure and exported so the non-converged accounting is
+// pinned directly — no march shape is known to reach a
+// >1¢ residual (the delta map is a contraction), which is
+// exactly why the accounting must not depend on reaching
+// one to be correct.
+export function harvestResidualSettlement(
+  residualDollars: number,
+  chainUnpaidDollars: number,
+): { unpaidTaxAdd: number; refundCredit: number } {
+  // Non-finite guard (review pass 6, NICE-1): a NaN or
+  // infinite component is not a settlement amount — it
+  // settles as the $0 it can be priced as, so neither the
+  // unpaid-tax add nor the refund credit can come back
+  // NaN or infinite. Finite inputs settle exactly as
+  // before.
+  const residual = Number.isFinite(residualDollars) ? residualDollars : 0;
+  const chainUnpaid = Number.isFinite(chainUnpaidDollars)
+    ? Math.max(0, chainUnpaidDollars)
+    : 0;
+  if (Math.abs(residual) <= 0.01) {
+    return { unpaidTaxAdd: r2(chainUnpaid), refundCredit: 0 };
+  }
+  const net = r2(chainUnpaid + residual);
+  return net >= 0
+    ? { unpaidTaxAdd: net, refundCredit: 0 }
+    : { unpaidTaxAdd: 0, refundCredit: r2(-net) };
+}
+
 function r2(n: number): number {
   return Math.round(n * 100) / 100;
 }
@@ -3615,6 +3659,26 @@ export type RothPlanInputs = {
   firstDesignatedRothYearSpouse?: number | null;
   taxableStart: number;
   hsaStart: number;
+  // HSA OWNER (core engine review 2026-11-21, S-4): whose
+  // HSA the single pooled hsaStart balance is. The balance
+  // stays one pool (no per-owner split); the owner names
+  // only the age the §223(f)(4) 20% additional-tax gate
+  // reads when the last-resort HSA leg pays tax. Optional:
+  // absent / null = NOT ESTABLISHED — the gate keeps the
+  // legacy convention exactly (the primary's age while
+  // both spouses are alive, the survivor's once the
+  // balances combine), bit-identical to before this field
+  // existed. "spouse" gates on the spouse's age while both
+  // spouses are alive (falling back to the primary's age
+  // when no spouse birth year is entered, so the gate
+  // never reads an invented age); "primary" gates on the
+  // primary's. Once the survivor combination has happened
+  // the survivor owns the combined pool whichever spouse
+  // held it before (a deceased spouse's HSA passes to the
+  // survivor beneficiary), so survivor years always gate
+  // on the survivor's age. NEVER inferred: not from the
+  // snapshot bucket, not from either spouse's age.
+  hsaOwner?: "primary" | "spouse" | null;
   taxableBasisPct: number; // % of the taxable balance that is cost basis
   // True when the plan's basis % is BLANK (not entered): the
   // record layer maps blank to 100 (no modeled gains on draws),
@@ -5396,6 +5460,36 @@ export type RothYear = {
   // only that the settlement iteration reached an exact
   // fixed point — never that the year respects its ceilings.
   ceilingBreached: boolean;
+  // HARVEST TAX-DELTA DIAGNOSTIC (core engine review
+  // 2026-11-21, S-2): the gain harvest's tax delta is paid
+  // through its own fixed point (the payment legs' income
+  // re-prices the delta). harvestTaxResidualCents is the
+  // SIGNED residual of the committed round in integer
+  // cents: the priced delta (the tax the committed pricing
+  // carries) minus the assumed delta the debit chain paid
+  // against. Positive = priced tax the chain underpaid;
+  // negative = the chain overpaid. harvestTaxConverged is
+  // true when |residual| ≤ 1¢ (the iteration's own
+  // tolerance) — including years with no harvest or no
+  // positive tax delta, where the residual is 0 by
+  // construction. harvestTaxIterations counts the priced
+  // rounds; harvestTaxStopReason names why the iteration
+  // stopped ("converged", "repeated-delta" for a cycle,
+  // "iteration-limit", or "no-tax-delta" when no positive
+  // delta ever entered the iteration). A residual beyond
+  // the 1¢ tolerance is settled, never discarded: a
+  // positive one joins the year's unpaid tax and a
+  // negative one offsets the chain's unpaid remainder,
+  // refunding any excess into Taxable (see
+  // harvestResidualSettlement).
+  harvestTaxResidualCents: number;
+  harvestTaxConverged: boolean;
+  harvestTaxIterations: number;
+  harvestTaxStopReason:
+    | "converged"
+    | "repeated-delta"
+    | "iteration-limit"
+    | "no-tax-delta";
 };
 
 export type RothPlanResult = {
@@ -6942,18 +7036,25 @@ export function simulateRothPlan(
       // still fall pro-rata by balance, as before (the parcel
       // is not identified with any one tier), but tier basis
       // is reduced so the TOTAL basis removed equals the
-      // parcel's basis exactly: forced removals first (a tier
-      // whose basis would exceed its post-removal balance
-      // sheds the excess, holding the basis ≤ balance
-      // invariant — if those forced removals alone exceed
-      // the parcel's basis, they stand, as the invariant is
-      // what the rest of the march clamps against), then the
-      // rest allocated pro-rata to the tiers' basis, clamped
-      // at each tier's own basis, with
-      // any clamped remainder redistributed to tiers with
-      // headroom until the full parcel basis is removed; no
-      // tier's basis goes below 0 or above its post-removal
-      // balance. When giftOutflowBasis is ABSENT, the legacy
+      // parcel's basis exactly (clamped to the total basis):
+      // forced removals first (a tier whose basis would
+      // exceed its post-removal balance sheds the excess —
+      // but only up to the parcel's basis in total: when the
+      // forced need alone exceeds the parcel, the parcel is
+      // allocated across the forced tiers in proportion to
+      // their forced need and no more basis leaves than the
+      // parcel carries, so an underwater tier can stay
+      // underwater rather than the gift silently removing
+      // basis the parcel never had — core engine review
+      // 2026-11-21, S-5), then any remaining parcel basis
+      // allocated pro-rata to the tiers' basis, clamped at
+      // each tier's own basis, with any clamped remainder
+      // redistributed to tiers with headroom until the full
+      // parcel basis is removed; no tier's basis goes below
+      // 0. The one exception: a gift that removes the ENTIRE
+      // taxable pool takes all of its basis with it — no
+      // basis can stand behind a $0 pool. When
+      // giftOutflowBasis is ABSENT, the legacy
       // fallback applies: the gifted shares carry a pro-rata
       // share of the basis dollars out with them — the ratio
       // itself is unchanged by the removal — pro-rata across
@@ -6971,15 +7072,30 @@ export function simulateRothPlan(
             for (const t of tierState) {
               t.bal -= t.bal * frac;
             }
+            // S-5: the total removed is the parcel's basis
+            // exactly — or, when the gift takes the whole
+            // pool, the whole basis (see the note above).
+            const basisToRemove =
+              removed >= taxable ? taxableBasisDollars : parcelBasis;
             let removedBasis = 0;
-            for (const t of tierState) {
-              const forced = Math.max(0, t.basis - t.bal);
-              if (forced > 0) {
-                t.basis -= forced;
-                removedBasis += forced;
-              }
+            const forcedNeeds = tierState.map((t) =>
+              Math.max(0, t.basis - t.bal),
+            );
+            const forcedTotal = forcedNeeds.reduce((sum, f) => sum + f, 0);
+            if (forcedTotal > 0) {
+              // Forced removals are prioritized but capped at
+              // the parcel: proportional shares when the
+              // forced need exceeds what the parcel carries.
+              const forcedScale = Math.min(1, basisToRemove / forcedTotal);
+              tierState.forEach((t, i) => {
+                const forced = (forcedNeeds[i] ?? 0) * forcedScale;
+                if (forced > 0) {
+                  t.basis -= forced;
+                  removedBasis += forced;
+                }
+              });
             }
-            let remaining = parcelBasis - removedBasis;
+            let remaining = basisToRemove - removedBasis;
             while (remaining > 1e-9) {
               const totalBasis = tierState.reduce((s, t) => s + t.basis, 0);
               if (totalBasis <= 0) break;
@@ -7001,10 +7117,13 @@ export function simulateRothPlan(
             }
             taxableBasisDollars = tierState.reduce((s, t) => s + t.basis, 0);
           } else {
-            taxableBasisDollars = Math.max(
-              0,
-              taxableBasisDollars - parcelBasis,
-            );
+            // The entire-pool exception (S-5) in the single
+            // pool too: a gift that takes the whole pool
+            // takes all of its basis with it.
+            taxableBasisDollars =
+              removed >= taxable
+                ? 0
+                : Math.max(0, taxableBasisDollars - parcelBasis);
           }
         } else if (tiersActive && tierState) {
           const frac = removed / taxable;
@@ -7500,19 +7619,27 @@ export function simulateRothPlan(
       // (conversions draw his balance first), the survivor's
       // once the balances are combined.
       const convOwnerAge = survCombined ? (survivorAge ?? age) : age;
-      // HSA OWNER AGE (Engine Review C9, Build 4 — W2-D1):
-      // the age the §223(f)(4) additional-tax gate reads.
-      // The engine carries a SINGLE HSA balance (hsaStart)
-      // with no owner split — no record field attributes it
-      // to one spouse — so the gate uses the same owner-age
-      // convention as the conversion above: the primary's age
-      // while both spouses are alive, the survivor's once the
-      // balances are combined. A spouse-owned HSA in a year
-      // the two ages straddle 65 would price the gate on the
-      // wrong age; that is a disclosed limitation of the
-      // single-balance model, not a silent assumption (see
-      // the debitUnpaid HSA leg and the builder report).
-      const hsaOwnerAge = survCombined ? (survivorAge ?? age) : age;
+      // HSA OWNER AGE (Engine Review C9, Build 4 — W2-D1;
+      // core engine review 2026-11-21, S-4): the age the
+      // §223(f)(4) additional-tax gate reads. The engine
+      // carries a SINGLE HSA balance (hsaStart) with no
+      // owner split; inputs.hsaOwner names whose pool it is
+      // for this gate alone. Absent / null (not established)
+      // keeps the legacy convention exactly — the primary's
+      // age while both spouses are alive, the survivor's
+      // once the balances are combined — so an untouched
+      // plan prices bit-identically. "spouse" gates on the
+      // spouse's age before the combination (the primary's
+      // when no spouse birth year is entered — never an
+      // invented age); after the combination the survivor
+      // owns the combined pool either way, so survivor
+      // years gate on the survivor's age regardless of the
+      // entered owner.
+      const hsaOwnerAge = survCombined
+        ? (survivorAge ?? age)
+        : inputs.hsaOwner === "spouse"
+          ? (spouseAge ?? age)
+          : age;
       // RULE-OF-55 SHELTER (C9 Build 1 fix 1 — MUST 2): the
       // withheld part of a conversion is a distribution from
       // the distributing plan, so §72(t)(2)(A)(v) shelters it
@@ -8109,10 +8236,11 @@ export function simulateRothPlan(
           // pre-tax legs' under-100% condition); past that
           // the iteration keeps its best state and reports
           // non-convergence, exactly as the other legs do.
-          // The owner age is hsaOwnerAge (the primary's
-          // while both spouses are alive, the survivor's
-          // once combined — the engine carries one HSA
-          // balance with no owner split).
+          // The owner age is hsaOwnerAge (the entered
+          // owner's age while both spouses are alive —
+          // the primary's when no owner is established,
+          // the legacy convention — and the survivor's
+          // once combined; see the hsaOwnerAge note).
           const hsaAvail = Math.max(0, hsaBal);
           if (hsaAvail > 0) {
             const addlRate = hsaOwnerAge < 65 ? 0.2 : 0;
@@ -9925,6 +10053,15 @@ export function simulateRothPlan(
     // is counted in the year's unpaid tax (round-5 fix 1),
     // never silently dropped.
     let gainsHarvested = 0;
+    // HARVEST DIAGNOSTIC (S-2): defaults describe a year
+    // whose harvest never entered the tax-delta iteration
+    // (toggle off, no available gain, or a non-positive
+    // delta settled exactly) — residual 0, converged.
+    let harvestTaxResidualCents = 0;
+    let harvestTaxConverged = true;
+    let harvestTaxIterations = 0;
+    let harvestTaxStopReason: RothYear["harvestTaxStopReason"] =
+      "no-tax-delta";
     // (Engine Review C3, C3-V1): the gain the harvest's own
     // tax-payment sale realizes (pay − basis removed), $0
     // when the harvest pays no tax from Taxable. It is priced
@@ -10249,8 +10386,16 @@ export function simulateRothPlan(
               let bestLegs = legs;
               let bestPriced = hp;
               let bestDiff = Infinity;
+              // S-2 diagnostic: the committed round's priced
+              // delta beside its assumed delta, the round
+              // count, and why the iteration stopped.
+              let bestNewDelta = delta0;
+              let harvestIterations = 0;
+              let harvestStop: RothYear["harvestTaxStopReason"] =
+                "iteration-limit";
               const seenDeltas = new Set<number>();
               for (let iter = 0; iter < 100; iter++) {
+                harvestIterations = iter + 1;
                 const p = priceWith(
                   realizedGains + gainsHarvested + legs.paySaleGains,
                   extraDraw +
@@ -10272,9 +10417,16 @@ export function simulateRothPlan(
                   bestDelta = delta;
                   bestLegs = legs;
                   bestPriced = p;
+                  bestNewDelta = newDelta;
                 }
-                if (diff <= 0.01) break;
-                if (seenDeltas.has(newDelta)) break;
+                if (diff <= 0.01) {
+                  harvestStop = "converged";
+                  break;
+                }
+                if (seenDeltas.has(newDelta)) {
+                  harvestStop = "repeated-delta";
+                  break;
+                }
                 seenDeltas.add(newDelta);
                 delta = newDelta;
                 legs = legsFor(delta);
@@ -10388,11 +10540,44 @@ export function simulateRothPlan(
                   rothEarningsIncome + harvestRothOut.income,
                 );
                 if (harvestRothOut.unknown) rothBasisUnknownYear = true;
-                // UNPAID TAX (round-5 fix 1): whatever even the
-                // Roth leg could not cover is still owed — it
-                // joins the year's unpaid tax rather than
-                // vanishing at the end of this chain.
-                unpaidTaxYear = r2(unpaidTaxYear + bestLegs.unpaid);
+              }
+              // S-2: surface the committed round's signed
+              // residual and settle it (see
+              // harvestResidualSettlement). The chain's
+              // unpaid remainder (round-5 fix 1: whatever
+              // even the Roth leg could not cover is still
+              // owed) settles together with the residual —
+              // a positive residual beyond tolerance joins
+              // unpaid tax instead of being absorbed as if
+              // paid, a negative one offsets the remainder
+              // and refunds any excess into Taxable at 100%
+              // basis like the harvest-credit inflow. Within
+              // tolerance this is exactly the pre-S-2
+              // accounting.
+              const harvestResidual = r2(bestNewDelta - bestDelta);
+              harvestTaxResidualCents = Math.round(harvestResidual * 100);
+              harvestTaxConverged = Math.abs(harvestResidual) <= 0.01;
+              harvestTaxIterations = harvestIterations;
+              harvestTaxStopReason = harvestStop;
+              const residualSettlement = harvestResidualSettlement(
+                harvestResidual,
+                bestLegs.unpaid,
+              );
+              unpaidTaxYear = r2(
+                unpaidTaxYear + residualSettlement.unpaidTaxAdd,
+              );
+              if (residualSettlement.refundCredit > 0) {
+                taxableBal += residualSettlement.refundCredit;
+                fundHarvestTaxTaxable -= residualSettlement.refundCredit;
+                if (tiersActive && tierState) {
+                  buyIntoTiers(tierState, residualSettlement.refundCredit);
+                  taxableBasisDollars = tierState.reduce(
+                    (sum, t) => sum + t.basis,
+                    0,
+                  );
+                } else {
+                  taxableBasisDollars += residualSettlement.refundCredit;
+                }
               }
               // The step-up can never carry the basis past the
               // balance it steps up within.
@@ -11499,6 +11684,10 @@ export function simulateRothPlan(
         yearCeilings != null &&
         ceilingsActive(yearCeilings) &&
         !respectsCeilings(priced, additional),
+      harvestTaxResidualCents,
+      harvestTaxConverged,
+      harvestTaxIterations,
+      harvestTaxStopReason,
     });
   }
 

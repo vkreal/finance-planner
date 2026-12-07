@@ -570,7 +570,7 @@ describe("R8-S2 dividend validation (Box 1a total / Box 1b portion)", () => {
     expect(res.niit).toBeGreaterThan(0);
   });
 
-  test("envelope reports contract 165 on the tax-year tool", async () => {
+  test("envelope reports contract 166 on the tax-year tool", async () => {
     const res = await dispatchTool(
       "retirement_tax_year",
       fictionalScenario({
@@ -579,7 +579,9 @@ describe("R8-S2 dividend validation (Box 1a total / Box 1b portion)", () => {
       }),
     );
     const env = expectEnvelope(res);
-    expect(env.apiContractVersion).toBe(165);
+    // 166 since the core engine review SHOULD/gap batch
+    // (required hsaOwner writer key — see types.ts).
+    expect(env.apiContractVersion).toBe(166);
     // The dividend fields are priced by this tool, so they are not
     // ignored — but the fictional scenario's retirementAge, endAge
     // and taxableBasisPct are (tax_year prices neither), and are

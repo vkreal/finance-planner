@@ -430,6 +430,15 @@ export const RetirementQuestionInputs = z.strictObject({
    *  survivor benefit, 60–70. Absent → the simplified
    *  max-of-two-benefits rule. */
   survivorClaimAge: z.number().int().finite().min(60).max(70).optional(),
+  // HSA owner (core engine review 2026-11-21, S-4): whose
+  // HSA the pooled hsa balance is, for the §223(f)(4)
+  // additional-tax age gate alone. Absent → not established
+  // (the legacy primary/survivor gate). Never inferred.
+  /** Whose HSA the pooled balance is ("primary" / "spouse"),
+   *  for the pre-65 additional-tax age gate. Absent → not
+   *  established; the gate reads the primary's age (the
+   *  survivor's once combined). */
+  hsaOwner: z.enum(["primary", "spouse"]).optional(),
 
   // --- Monte Carlo. ---
   /** Monte Carlo seed. Default (in normalize): 12345

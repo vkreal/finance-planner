@@ -100,6 +100,9 @@ export interface NormalizedScenario {
   survivorWho: "primary" | "spouse";
   survivorDeathYear: number | null;
   survivorClaimAge: number | null;
+  // HSA owner (S-4): null = not established (the legacy
+  // primary/survivor age gate).
+  hsaOwner: "primary" | "spouse" | null;
   pretaxDollars: number;
   taxableDollars: number;
   rothDollars: number;
@@ -1757,6 +1760,7 @@ export function normalizeInputs(
   const survivorWho = input.survivorWho ?? "primary";
   const survivorDeathYear = input.survivorDeathYear ?? null;
   const survivorClaimAge = input.survivorClaimAge ?? null;
+  const hsaOwner = input.hsaOwner ?? null;
   const firstRmdDeferralPrimary = input.firstRmdDeferralPrimary ?? null;
   const firstRmdDeferralSpouse = input.firstRmdDeferralSpouse ?? null;
   record(
@@ -1789,6 +1793,14 @@ export function normalizeInputs(
     input.survivorClaimAge === undefined ? "assumption" : "user",
     input.survivorClaimAge === undefined
       ? "No survivor claiming age entered — survivor years price on the simplified max-of-two-benefits rule."
+      : "Provided by caller.",
+  );
+  record(
+    "hsaOwner",
+    hsaOwner,
+    input.hsaOwner === undefined ? "assumption" : "user",
+    input.hsaOwner === undefined
+      ? "No HSA owner entered — the pre-65 additional-tax gate reads the primary's age (the survivor's once combined)."
       : "Provided by caller.",
   );
   record(
@@ -1838,6 +1850,7 @@ export function normalizeInputs(
     survivorWho,
     survivorDeathYear,
     survivorClaimAge,
+    hsaOwner,
     pretaxDollars,
     taxableDollars,
     rothDollars,

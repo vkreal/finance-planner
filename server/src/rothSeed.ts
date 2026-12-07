@@ -109,6 +109,10 @@ export type RothSeedInputs = {
   // readout counts the seed's whole Cash bucket as free.
   cashSetAsideCents: null;
   hsaCents: null;
+  // HSA owner seeds blank (null = not established, the
+  // legacy age gate), like every optional pricing input
+  // the seed does not presume.
+  hsaOwner: null;
   taxableBasisPct: null;
   taxableTiers: null;
   // Taxable yields seed blank (null = no yield entered — and
@@ -257,6 +261,7 @@ export function seedRothInputs(derived: {
     taxableExcludeCents: null,
     cashSetAsideCents: null,
     hsaCents: null,
+    hsaOwner: null,
     taxableBasisPct: null,
     taxableTiers: null,
     taxableDividendYieldPct: null,

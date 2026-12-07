@@ -153,6 +153,9 @@ describe("advertised schema == accepting schema", () => {
       "survivorWho",
       "survivorDeathYear",
       "survivorClaimAge",
+      // Core engine review 2026-11-21, S-4: the HSA owner
+      // prices the §223(f)(4) age gate in the march.
+      "hsaOwner",
       // Engine Review 6: explicitly supplied prior-year filed
       // returns price the IRMAA lookback.
       "priorYearMagi",

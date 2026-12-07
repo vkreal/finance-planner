@@ -482,6 +482,12 @@ export const BASE_INPUT_SCHEMA: Record<string, unknown> = {
       description:
         "The survivor's Social Security claiming age for the enhanced survivor benefit (60–70). The engine prices the SSA survivor rules from it — the widow(er)'s limit, the claiming-age reduction from 60, the delayed credits accrued to the month of death. No claim-one-then-switch optimization: a survivor who claims the survivor benefit and later switches to their own benefit is priced as the larger of the two each year, not as the optimized switch. Absent means the simplified max-of-two-benefits rule. Never inferred: no claiming age is assigned from anything else entered.",
     },
+    hsaOwner: {
+      type: "string",
+      enum: ["primary", "spouse"],
+      description:
+        "Whose HSA the pooled hsa balance is, for the \u00a7223(f)(4) 20% additional-tax age gate when the HSA pays tax before 65. \"spouse\" gates on the spouse's age while both spouses are alive; absent means the owner is not established and the gate reads the primary's age (the survivor's once a survivor scenario's balances combine). Never inferred.",
+    },
     mcSeed: {
       type: "integer",
       description: "Random seed for the Monte Carlo run, for reproducibility.",

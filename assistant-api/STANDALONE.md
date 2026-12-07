@@ -139,7 +139,7 @@ Every call returns one JSON envelope:
   "ok": true,
   "source": "finance-planner-engine",
   "adapterVersion": "assistant-api 0.1.0",
-  "apiContractVersion": 165,
+  "apiContractVersion": 166,
   "taxLawYear": 2026,
   "effectiveInputs": { "...": "what was priced" },
   "assumptions": [ { "field": "…", "value": "…", "provenance": "…" } ],

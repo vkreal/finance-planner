@@ -205,6 +205,81 @@ describe("withdrawal orders — full mode (R4-S1)", () => {
     }
   });
 
+  // Core engine review 2026-11-21, gap (b): test (2) above
+  // pins adapter-vs-engine agreement only on draw-order
+  // scenarios, whose conversionsTotal is $0 — a fill-strategy
+  // mapping break (ceilings shape, conversion totals) would
+  // pass it. This fixture mirrors (2) on the limited-mode
+  // conversion fills, where conversions are nonzero.
+  test("(2b) fill strategies: adapter matches runRothCompare to the cent, conversions nonzero", async () => {
+    const s = normalizedScenario();
+    const results = expectOk(await compareRothConversions(s)) as unknown as CompareResults;
+    expect(results.scenarios.map((m) => m.name)).toEqual([
+      "do-nothing",
+      "fill-12%",
+      "fill-22%",
+      "fill-22%-irmaa-tier-1",
+    ]);
+    // The four limited-mode ceiling scenarios exactly as
+    // compareRothConversions builds them (NO_CEILINGS_CENTS
+    // with the bracket / IRMAA caps set), priced directly.
+    const NO_CEILINGS_CENTS = {
+      bracketTopPct: null,
+      irmaaTierCap: null,
+      ltcgZeroCap: false,
+      acaCliffCap: false,
+      acaCliffCapFamilyOnly: false,
+      magiCapCents: null,
+      acaCliffBufferCents: null,
+    };
+    const direct = runRothCompare(
+      buildRothCompareBase(s),
+      [
+        { name: "do-nothing", overrides: { ceilings: null } },
+        {
+          name: "fill-12%",
+          overrides: { ceilings: { ...NO_CEILINGS_CENTS, bracketTopPct: 12 } },
+        },
+        {
+          name: "fill-22%",
+          overrides: { ceilings: { ...NO_CEILINGS_CENTS, bracketTopPct: 22 } },
+        },
+        {
+          name: "fill-22%-irmaa-tier-1",
+          overrides: {
+            ceilings: { ...NO_CEILINGS_CENTS, bracketTopPct: 22, irmaaTierCap: 1 },
+          },
+        },
+      ],
+      s.startYear,
+      "do-nothing",
+    );
+    expect(direct.ok).toBe(true);
+    expect(direct.scenarios).toHaveLength(4);
+    for (const m of results.scenarios) {
+      const d = direct.scenarios.find((x) => x.name === m.name)!;
+      expect(d).toBeDefined();
+      expect(m.lifetimeNetCost).toBe(Math.round(d.netCostCents) / 100);
+      expect(m.endingWealth).toBe(
+        Math.round(d.endingAfterTaxWealthCents) / 100,
+      );
+      expect(m.lifetimeTax).toBe(Math.round(d.totalTaxCents) / 100);
+      expect(m.acaCreditKept).toBe(Math.round(d.acaCreditCents) / 100);
+      expect(m.irmaaTotal).toBe(Math.round(d.irmaaCents) / 100);
+      const directConversions =
+        d.years.reduce((sum, y) => sum + y.conversionCents, 0) / 100;
+      expect(m.conversionsTotal).toBe(directConversions);
+      // The point of the fixture: fill strategies convert.
+      if (m.name === "do-nothing") {
+        expect(m.conversionsTotal).toBe(0);
+      } else {
+        expect(m.conversionsTotal).toBeGreaterThan(0);
+      }
+    }
+    expect(results.winnerByNetCost).toBe(direct.winnerByNetCost);
+    expect(results.winnerByEndingWealth).toBe(direct.winnerByEndingWealth);
+  });
+
   test("(3)(4)(5)(6) baseline once, deltas reconcile, winners are min cost / max wealth", async () => {
     for (const scope of ["limited", "full"] as const) {
       const results = expectOk(

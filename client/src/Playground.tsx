@@ -4763,6 +4763,12 @@ export function Playground({
     if (!inputs) return null;
     const patched = {
       ...inputs,
+      // HSA owner (S-4): the record's entered owner, via
+      // the prefill source — the same threading
+      // spouseSoleBeneficiary gets, so the saved years
+      // priced here read the owner's age at the
+      // additional-tax gate exactly as the plan march does.
+      hsaOwner: pgPrefillSource.hsaOwner,
       pretaxStart: pgPrefillSource.pretaxStart,
       pretaxSpouseStart: pgPrefillSource.pretaxSpouseStart ?? 0,
       rothStart: pgPrefillSource.rothStart,
@@ -10058,6 +10064,13 @@ type PgPrefillSource = {
   taxReturnOrdinaryDividends: number | null;
   taxReturnYear: number | null;
   spouseSoleBeneficiary: boolean;
+  // HSA owner (S-4): whose HSA the pooled balance is, from
+  // the saved record — null = not established (the legacy
+  // additional-tax age gate). Threaded into the saved
+  // plan's inputs below exactly as spouseSoleBeneficiary
+  // is, so the years priced here gate on the same age the
+  // plan march gates on.
+  hsaOwner: "primary" | "spouse" | null;
   // The reciprocal beneficiary fact (N-1, engines review
   // round 2): the primary is the sole beneficiary of the
   // SPOUSE's pre-tax accounts — a SEPARATE fact from
@@ -10278,6 +10291,7 @@ function pgPrefillSourceFrom(
     taxReturnOrdinaryDividends: taxReturnDollars.ordinaryDividends,
     taxReturnYear: data.taxReturn.taxReturnYear ?? null,
     spouseSoleBeneficiary: s ? (s.spouseSoleBeneficiary ?? true) : true,
+    hsaOwner: s ? (s.hsaOwner ?? null) : null,
     primarySoleBeneficiaryOfSpouse: s
       ? (s.primarySoleBeneficiaryOfSpouse ?? null)
       : null,

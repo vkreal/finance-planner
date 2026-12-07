@@ -124,9 +124,18 @@ export const ADAPTER_VERSION = "assistant-api 0.1.0";
  * (2026-11-17) adds the retirement_dynamic_withdrawal tool — a new
  * MCP tool and a new entry in the capabilities guide — so the
  * adapter reports 165; actions.ts stays 163 (no engine pricing
- * behaviour changed).
+ * behaviour changed). Core engine review 2026-11-21 SHOULD/gap
+ * batch: the adapter's own hsaOwner input (S-4) is optional and
+ * additive — absent prices exactly as before — but actions.ts
+ * makes hsaOwner a REQUIRED key in its writer payloads (null
+ * accepted, omission rejected so an omitted key cannot erase
+ * an entered owner), so a pre-batch writer payload no longer
+ * validates there and the actions contract moves 165 to 166.
+ * The adapter reports 166 to stay matching actions.ts, whose
+ * ENGINE_VERSION stamp also moved to engine-3 for the batch's
+ * pricing-behaviour changes.
  */
-export const API_CONTRACT_VERSION_REPORTED = 165;
+export const API_CONTRACT_VERSION_REPORTED = 166;
 
 /**
  * Canonical field order (Engine Review C1: moved verbatim from
@@ -217,6 +226,7 @@ export const FIELD_ORDER: string[] = [
   "survivorWho",
   "survivorDeathYear",
   "survivorClaimAge",
+  "hsaOwner",
   "mcSeed",
   "mcRuns",
   "compareAges",

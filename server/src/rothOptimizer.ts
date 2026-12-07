@@ -104,6 +104,7 @@ type TaxableTier,
 } from "./taxEngine";
 import {
 CURRENT_LAW,
+TAX_LAW_YEARS,
 FPL_GUIDELINES,
 fplFor,
 fullRetirementAgeMonths,
@@ -392,6 +393,19 @@ export type CandidateIntegrity = {
   maxMismatchAcaCreditCents: number;
   maxMismatchRothCents: number;
   maxMismatchHsaCents: number;
+  // Worst harvest tax-delta residual over the march, integer
+  // cents (core engine review 2026-11-21, S-2): the largest
+  // |priced delta − paid-against delta| of any year's harvest
+  // fixed point. Judged by the same tolerance as the
+  // settlement components — a harvest residual beyond it is
+  // priced tax the debit chain did not pay (or overpaid),
+  // settled into unpaid tax / refund by the march, and a
+  // candidate carrying one is not crowned clean. Always
+  // finite (review pass 7, NICE-1): a non-finite residual
+  // (or a finite one past the cap) reports the cap,
+  // Number.MAX_SAFE_INTEGER, never Infinity on the wire —
+  // the invalid verdict and its reason are unchanged.
+  maxHarvestTaxResidualCents: number;
   // Ceiling-breach counts: all breached years, and the subset
   // breached at conversion $0 (draws alone — not a defect).
   ceilingBreachedYears: number;
@@ -413,6 +427,9 @@ export function assessCandidateIntegrity(
   let maxMismatchAcaCreditCents = 0;
   let maxMismatchRothCents = 0;
   let maxMismatchHsaCents = 0;
+  let maxHarvestTaxResidualCents = 0;
+  let harvestResidualNonFinite = false;
+  const harvestResidualYears: number[] = [];
   const acaMismatchYears: number[] = [];
   const rothMismatchYears: number[] = [];
   const hsaMismatchYears: number[] = [];
@@ -442,6 +459,31 @@ export function assessCandidateIntegrity(
     const hsa = mismatch.hsa ?? 0;
     if (hsa > 0) hsaMismatchYears.push(y.year);
     maxMismatchHsaCents = Math.max(maxMismatchHsaCents, hsa);
+    // (S-2): the harvest residual, read defensively like the
+    // mismatch components — a mapped row without the field
+    // reads 0, never NaN. A present but non-finite residual
+    // (review pass 6, NICE-1) is not a clean year either:
+    // it reads as an unbounded residual, so the candidate
+    // is invalid with the reason below naming it, instead
+    // of NaN comparisons silently crowning it valid. The
+    // reported maximum is capped finite (review pass 7,
+    // NICE-1): a non-finite residual, and a finite one past
+    // the cap, both report Number.MAX_SAFE_INTEGER — the
+    // verdict and reason keep the non-finite naming through
+    // harvestResidualNonFinite, and Infinity never rides
+    // the wire (where JSON would launder it to null).
+    const harvestResidualRaw = y.harvestTaxResidualCents ?? 0;
+    if (!Number.isFinite(harvestResidualRaw)) {
+      harvestResidualNonFinite = true;
+    }
+    const harvestResidual = Number.isFinite(harvestResidualRaw)
+      ? Math.min(Math.abs(harvestResidualRaw), Number.MAX_SAFE_INTEGER)
+      : Number.MAX_SAFE_INTEGER;
+    if (harvestResidual > 0) harvestResidualYears.push(y.year);
+    maxHarvestTaxResidualCents = Math.max(
+      maxHarvestTaxResidualCents,
+      harvestResidual,
+    );
     if (y.ceilingBreached) {
       ceilingBreachedYears++;
       if (conversion <= 0) ceilingBreachedAtZeroConversionYears++;
@@ -484,6 +526,15 @@ export function assessCandidateIntegrity(
         `(HSA ${maxMismatchHsaCents}¢ in ${hsaMismatchYears.join(", ")})`,
     );
   }
+  if (maxHarvestTaxResidualCents > SETTLEMENT_TOLERANCE_CENTS) {
+    reasons.push(
+      harvestResidualNonFinite
+        ? `unresolved harvest tax-delta residual above the ${SETTLEMENT_TOLERANCE_CENTS}¢ tolerance ` +
+            `(harvest residual is not a finite number in ${harvestResidualYears.join(", ")})`
+        : `unresolved harvest tax-delta residual above the ${SETTLEMENT_TOLERANCE_CENTS}¢ tolerance ` +
+            `(harvest ${maxHarvestTaxResidualCents}¢ in ${harvestResidualYears.join(", ")})`,
+    );
+  }
   if (convertingBreachedYears.length > 0) {
     reasons.push(
       `ceiling still breached with conversion above $0 in ${convertingBreachedYears.join(", ")} ` +
@@ -517,6 +568,7 @@ export function assessCandidateIntegrity(
     maxMismatchAcaCreditCents,
     maxMismatchRothCents,
     maxMismatchHsaCents,
+    maxHarvestTaxResidualCents,
     ceilingBreachedYears,
     ceilingBreachedAtZeroConversionYears,
     unpaidTaxTotal,
@@ -3725,6 +3777,16 @@ export type RothSavedLike = {
   // wins exactly as before and the exclusion is inert.
   taxableExcludeCents?: number | null;
   hsaCents: number | null;
+  // HSA owner (core engine review 2026-11-21, S-4).
+  // Optional: a saved record written before this build has
+  // no such key, which reads as null = owner NOT
+  // ESTABLISHED — the §223(f)(4) additional-tax gate keeps
+  // the legacy primary/survivor age convention and an
+  // untouched record prices bit-identically. "spouse"
+  // gates the pooled HSA's additional tax on the spouse's
+  // age while both spouses are alive (see taxEngine's
+  // RothPlanInputs.hsaOwner). Never inferred.
+  hsaOwner?: "primary" | "spouse" | null;
   taxableBasisPct: number | null;
   // Basis tiers (added with the BASIS TIERS build). Optional:
   // a saved record written before this build has no such key,
@@ -9701,6 +9763,29 @@ export type RothFundingRow = {
   // ceilingBreachedSemantics convention describeApi
   // publishes.
   ceilingBreached: boolean;
+  // FUNDING RESIDUE (core engine review 2026-11-21, S-6):
+  // the row's PRE-reconciliation signed residue in integer
+  // cents — totalNeedCents − sources − spendShortfallCents
+  // − unpaidTaxCents, measured before the ≤10¢
+  // reconciliation absorbs it onto the largest source.
+  // fundingResidueReconciledInto names that source field
+  // when the reconciliation fired, null when the residue
+  // was 0 or beyond the ≤10¢ bound (left standing, so the
+  // identity visibly does not foot). Display only: the
+  // cash identity and every source field are exactly as
+  // before — this surfaces what the reconciliation used
+  // to mask, so a systematic small break is visible in
+  // the row instead of absorbed silently.
+  fundingResidueCents: number;
+  fundingResidueReconciledInto: string | null;
+  // HARVEST TAX-DELTA DIAGNOSTIC (S-2, from the engine's
+  // RothYear): signed residual cents (priced delta −
+  // paid-against delta), converged flag, iteration count,
+  // stop reason. Display only.
+  harvestTaxResidualCents: number;
+  harvestTaxConverged: boolean;
+  harvestTaxIterations: number;
+  harvestTaxStopReason: RothYear["harvestTaxStopReason"];
   // Capital-loss carryforward ledger (T4, from the engine's
   // RothYearDetail; integer cents): the loss carried into
   // the year by character, the part this year's gains
@@ -9763,6 +9848,38 @@ export type RothFundingRow = {
   amtOwedCents: number;
 };
 
+// FUNDING RESIDUE DIAGNOSTIC (core engine review
+// 2026-11-21, S-6): given a funding row's signed
+// pre-reconciliation residue (needs − sources − shortfall
+// − unpaid tax, integer cents) and its source fields,
+// name the field the ≤10¢ reconciliation absorbs it into
+// (the largest source by absolute value, first in list
+// order on a tie — the reconciliation's standing rule), or
+// null when no reconciliation fires (residue 0, or beyond
+// the bound, where the break is left standing). Pure and
+// exported so the diagnostic is pinned on fabricated
+// residues no real march needs to produce.
+export function fundingResidueDiagnostic(
+  residueCents: number,
+  sources: readonly { key: string; cents: number }[],
+): { residueCents: number; reconciledInto: string | null } {
+  // Non-finite guard (review pass 6, NICE-1): a NaN or
+  // infinite residue is not a residue the reconciliation
+  // absorbed — it reports as the $0 / no-reconciliation
+  // diagnostic, never as absorbed into a source field.
+  if (!Number.isFinite(residueCents)) {
+    return { residueCents: 0, reconciledInto: null };
+  }
+  if (residueCents === 0 || Math.abs(residueCents) > 10 || sources.length === 0) {
+    return { residueCents, reconciledInto: null };
+  }
+  let largest = sources[0]!;
+  for (const src of sources) {
+    if (Math.abs(src.cents) > Math.abs(largest.cents)) largest = src;
+  }
+  return { residueCents, reconciledInto: largest.key };
+}
+
 export function buildRothFunding(
   inputs: RothPlanInputs,
   strategy: RothStrategy,
@@ -9822,6 +9939,14 @@ export function buildRothFunding(
       settlementStopReason: y.settlementStopReason,
       settlementInnerStopReason: y.settlementInnerStopReason,
       ceilingBreached: y.ceilingBreached,
+      // S-6: filled by the reconciliation below, once the
+      // row's needs and sources are final.
+      fundingResidueCents: 0,
+      fundingResidueReconciledInto: null,
+      harvestTaxResidualCents: y.harvestTaxResidualCents,
+      harvestTaxConverged: y.harvestTaxConverged,
+      harvestTaxIterations: y.harvestTaxIterations,
+      harvestTaxStopReason: y.harvestTaxStopReason,
       lossCarryInStCents: cents(y.detail.lossCarryInSt),
       lossCarryInLtCents: cents(y.detail.lossCarryInLt),
       lossAbsorbedCents: cents(y.detail.lossAbsorbed),
@@ -9878,12 +10003,17 @@ export function buildRothFunding(
       sourcesTotal -
       row.spendShortfallCents -
       row.unpaidTaxCents;
-    if (residue !== 0 && Math.abs(residue) <= 10) {
-      let largest: (typeof sourceKeys)[number] = sourceKeys[0];
-      for (const k of sourceKeys) {
-        if (Math.abs(row[k]) > Math.abs(row[largest])) largest = k;
-      }
-      row[largest] += residue;
+    // S-6: surface the pre-reconciliation residue and where
+    // it went, exactly as computed — the reconciliation
+    // itself (≤10¢ onto the largest source) is unchanged.
+    const diagnostic = fundingResidueDiagnostic(
+      residue,
+      sourceKeys.map((k) => ({ key: k, cents: row[k] })),
+    );
+    row.fundingResidueCents = diagnostic.residueCents;
+    row.fundingResidueReconciledInto = diagnostic.reconciledInto;
+    if (diagnostic.reconciledInto != null) {
+      row[diagnostic.reconciledInto as (typeof sourceKeys)[number]] += residue;
     }
     return row;
   });
@@ -9981,6 +10111,9 @@ export function planInputsFromSaved(
       saved.firstDesignatedRothYearSpouse ?? null,
     taxableStart: dollars(saved.taxableCents),
     hsaStart: dollars(saved.hsaCents),
+    // HSA owner passthrough (S-4): absent / null = not
+    // established, the engine's legacy gate exactly.
+    hsaOwner: saved.hsaOwner ?? null,
     taxableBasisPct: saved.taxableBasisPct ?? 100,
     // Blank-basis passthrough: a null saved basis % prices
     // draws exactly as before (mapped to 100 above), and the
@@ -10418,9 +10551,16 @@ export function compareStrategyDescription(
   return parts.join(" · ");
 }
 
-// Merge one scenario patch over the base saved shape and build
-// everything needed to price it. Returns null when the merged
-// shape has no primary birth year (nothing can be priced).
+// Merge one scenario patch over the base saved shape: the
+// merged saved shape a scenario prices, with every saved-shape
+// derivation applied (the canonical ACA schedule, the
+// claiming-age amount derivation, the cash-sleeve revisit, the
+// blank-yield fallback re-derivation). Split out of
+// buildCompareScenario (review pass 5, SHOULD-1) so a run that
+// cannot price — a merged shape with no primary birth year —
+// still records each scenario's effective saved shape in its
+// replay payload, and replay validation can rebuild the same
+// merged shape for its consistency check without pricing.
 //
 // The optional taxReturnActuals parameter carries the plan
 // record's stored tax-return actuals (the Form 1040 lines the
@@ -10429,13 +10569,11 @@ export function compareStrategyDescription(
 // callers that omit them keep the pre-v140 behaviour exactly
 // (the scenario inherits whatever fallback transients the base
 // shape carries).
-export function buildCompareScenario(
+function mergeCompareScenarioSaved(
   base: RothCompareBaseSaved,
-  name: string,
   overrides: RothCompareOverrides,
-  startYear: number,
   taxReturnActuals?: RothTaxReturnStored | null,
-): RothCompareScenarioBuilt | null {
+): RothCompareBaseSaved {
   /* CANONICALIZE THE BASE (Prompt 14 Finding 1 fix): resolve the
      base's ACA household schedule ONCE and write the resolved
      schedule back onto the base copy, deleting the legacy pair
@@ -10598,6 +10736,20 @@ export function buildCompareScenario(
       }
     }
   }
+  return merged;
+}
+
+// Merge one scenario patch over the base saved shape and build
+// everything needed to price it. Returns null when the merged
+// shape has no primary birth year (nothing can be priced).
+export function buildCompareScenario(
+  base: RothCompareBaseSaved,
+  name: string,
+  overrides: RothCompareOverrides,
+  startYear: number,
+  taxReturnActuals?: RothTaxReturnStored | null,
+): RothCompareScenarioBuilt | null {
+  const merged = mergeCompareScenarioSaved(base, overrides, taxReturnActuals);
   const inputs = planInputsFromSaved(merged, startYear);
   if (!inputs) return null;
   const strategy = compareStrategyFromSaved(merged);
@@ -10738,6 +10890,13 @@ export type RothCompareScenarioYear = {
   settlementPasses: number;
   settlementStopReason: "converged" | "repeated-assumption" | "iteration-limit";
   settlementInnerStopReason: "converged" | "repeated-assumption" | "iteration-limit";
+  // Harvest tax-delta diagnostic (S-2, from the engine's
+  // RothYear): signed residual cents, converged flag,
+  // iteration count, stop reason. Display only.
+  harvestTaxResidualCents: number;
+  harvestTaxConverged: boolean;
+  harvestTaxIterations: number;
+  harvestTaxStopReason: RothYear["harvestTaxStopReason"];
   // Ceiling breached (round-8 SHOULD-1, from the engine's
   // RothYear): true when a switched-on ceiling is still breached
   // by the year's final priced figures at conversion $0 — the
@@ -10880,6 +11039,1695 @@ export type RothCompareScenarioResult = {
   deltaEducationRefundableCents: number;
 };
 
+/* REPLAY PAYLOAD (core engine review 2026-11-21, gap (a);
+   construction canonicalization review pass 5, SHOULD-1;
+   missing-key fills and snapshot-at-entry review pass 6,
+   SHOULD-1/2; entry validation review pass 7, SHOULD-1):
+   everything a compare run priced from, frozen as plain
+   JSON data so the run can be reproduced exactly under the
+   same engine/law stamps — the resolved base saved shape
+   (balances explicit as resolved by the caller, threaded
+   transients included), the scenario names + overrides as
+   passed, the baseline, the startYear the run priced
+   from (never re-derived from the wall clock), the stored
+   tax-return actuals the blank-yield fallback derived
+   from, the provenance stamps, and each scenario's merged
+   effective saved shape — one per scenario on every return,
+   a refused run included, so the failure replays to the
+   same refusal. The run snapshots its inputs at entry —
+   base, scenarios, and actuals deep-cloned once, every
+   getter and proxy property read exactly once — and prices
+   and records from the snapshot only, so a changing getter
+   cannot price one shape and record another. Entry
+   validation then checks the snapshot against the field
+   catalogue below (see compareEntryDefect): a
+   garbage-typed, non-finite, alien-enum, null-entry, or
+   non-array shape refuses ok:false before pricing, its
+   payload recording the garbage encoded so replay refuses
+   the same payload naming the defect, identical payload
+   carried. Construction
+   canonicalizes exactly the shapes replay validation is
+   strict about, to the values the run priced with, so no
+   genuine payload is refused on replay: a missing required
+   saved-shape key in the base or an effective shape records
+   the null it priced as (a missing primary birth year
+   records null and replays to the run's own birth-year
+   refusal); a resolved balance still null at construction
+   (no snapshot to follow — the plan builder prices it $0)
+   is recorded as the explicit $0 it priced as, in the base
+   and in each effective shape (an overrides null clear
+   keeps its null in the scenarios list — the clear is the
+   scenario's meaning — while its effective shape shows the
+   explicit $0); array entries record their priced defaults
+   for missing keys (an entry the pricing sanitizer drops —
+   an unusable schedule step or IRMAA seed, a year-less
+   education entry — is dropped, never repaired by
+   guessing; a taxable tier with no basis percentage has no
+   priced default, so entry validation refuses the run
+   naming the missing key and replay validation refuses
+   the payload the same way); a ceilings object
+   records its priced defaults for absent or null fields
+   (the era modifier's null is the false it priced as);
+   partial tax-return actuals record the four stored fields
+   with the absent lines null. The saved-shape blocks carry exactly the
+   saved-shape keys, nested ceilings and array-entry keys
+   included (caller extras on the base or overrides objects
+   are not carried), and the whole payload is deep-cloned
+   through JSON at construction: later mutation of the
+   caller's objects cannot alter it, and what survives the
+   clone is exactly what a persisted copy would carry. The
+   payload is RETURNED, never written: runRothCompare is
+   compute-only (the Strategy Lab calls it repeatedly), so
+   persistence is the caller's decision. replayRothCompare
+   re-prices from a payload. */
+export type RothCompareReplayProvenance = {
+  apiContractVersion: number | null;
+  engineVersion: string | null;
+  lawYear: number;
+  lawYearsAvailable: number[];
+};
+export type RothCompareReplayPayload = {
+  payloadVersion: 1;
+  base: RothCompareBaseSaved;
+  scenarios: { name: string; overrides: RothCompareOverrides }[];
+  baselineName: string | null;
+  startYear: number;
+  taxReturnActuals: RothTaxReturnStored | null;
+  provenance: RothCompareReplayProvenance;
+  effectiveInputs: { name: string; saved: RothCompareBaseSaved }[];
+};
+
+/* The saved-shape field catalogue entry validation,
+   replay validation, and payload construction share
+   (review pass 4, SHOULD-1/2; entry validation review
+   pass 7, SHOULD-1):
+   every key a RothCompareBaseSaved may carry, by the JSON
+   type its value must have — a finite number or null, a
+   boolean or null, one of a fixed set of strings or null
+   (the draw-order keys are the engine's own options), an
+   array of fixed-shape entries or null, or the ceilings
+   object or null. cashSetAsideCents is the one key beyond
+   the engine type: the saved record's display-only field
+   the action layer's base carries (actions.ts
+   rothInputFields), kept so a genuine action payload
+   validates and replays identically. A key outside this
+   catalogue is not part of the saved shape. */
+const REPLAY_NUMBER_FIELDS: ReadonlySet<string> = new Set([
+  "birthYearPrimary", "birthYearSpouse", "pretaxCents",
+  "pretaxSpouseCents", "pretax401kEligiblePrimaryCents",
+  "pretax401kEligibleSpouseCents", "separationAgePrimary",
+  "separationAgeSpouse", "survivorDeathYear", "survivorClaimAge",
+  "rothCents", "rothIraCents", "rothEmployerCents",
+  "rothContributionBasisPrimaryCents",
+  "rothContributionBasisSpouseCents", "firstRothYearPrimary",
+  "firstRothYearSpouse", "firstDesignatedRothYearPrimary",
+  "firstDesignatedRothYearSpouse", "taxableCents",
+  "taxableExcludeCents", "hsaCents", "taxableBasisPct",
+  "taxableDividendYieldPct", "taxableInterestYieldPct",
+  "yieldFallbackDividendPct", "yieldFallbackInterestPct",
+  "qualifiedDividendSharePct", "spendFromCashPct", "flexCutPct",
+  "flexFloorPct", "spendFromCashSleeveCents",
+  "annualSpendingCents", "retirementAge", "endAge",
+  "expectedReturnPct", "stocksPct", "ssPrimaryAnnualCents",
+  "ssPrimaryStartAge", "ssSpouseAnnualCents", "ssSpouseStartAge",
+  "otherOrdinaryCents", "taxExemptInterestCents",
+  "convertedAlreadyCents", "windowStartAge", "windowStopAge",
+  "protectMinTaxableCents", "preservePretaxCents",
+  "preserveExitRatePct", "claimAgeFloor", "drawOrderSwitchAge",
+  "acaHouseholdSize", "acaHouseholdSizeAfter", "acaStepDownYear",
+  "acaBenchmarkCoupleCents", "acaBenchmarkSingleCents",
+  "acaBenchmarkFamilyCents", "acaSpouseEndAge",
+  "healthPremiumAcaHouseholdCents", "healthPremiumAcaSingleCents",
+  "healthPremiumMedicarePerPersonCents", "inflationPct",
+  "stateRatePct", "capitalLossCarryInStCents",
+  "capitalLossCarryInLtCents", "capitalLossCarryInStWaCents",
+  "capitalLossCarryInLtWaCents", "itemizedMortgageInterestCents",
+  "itemizedSaltPaidCents", "itemizedCharitableCents",
+  "itemizedOtherCents", "heirRatePct", "fafsaReportableAssetsCents",
+  "collegeFallFromYear", "collegeFallThroughYear",
+  "yearlySalaryCents", "employer401kCents", "employerHsaCents",
+  "cashSetAsideCents",
+]);
+const REPLAY_BOOLEAN_FIELDS: ReadonlySet<string> = new Set([
+  "survivorEnabled", "firstRmdDeferralPrimary",
+  "firstRmdDeferralSpouse", "ssPrimaryNoBenefit",
+  "ssSpouseNoBenefit", "spouseSoleBeneficiary",
+  "primarySoleBeneficiaryOfSpouse", "optimizerGuardrail",
+  "optimizerBunching", "gainsHarvest",
+]);
+const REPLAY_ENUM_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  filingStatus: ["mfj", "single", "hoh"],
+  survivorWho: ["primary", "spouse"],
+  hsaOwner: ["primary", "spouse"],
+  payTaxFrom: ["taxable", "conversion"],
+  residenceState: ["WA", "other"],
+  drawOrder: ALL_DRAW_ORDERS.map((o) => drawOrderKey(o)),
+  drawOrderAfter: ALL_DRAW_ORDERS.map((o) => drawOrderKey(o)),
+};
+// Array fields and the exact entry shape each carries:
+// entry key -> the JSON type its value must have ("integer"
+// is a finite whole number, "filingStatus" the enum above).
+const REPLAY_ARRAY_FIELDS: Readonly<
+  Record<string, Readonly<Record<string, string>>>
+> = {
+  rothConversionLotsPrimary: {
+    year: "integer",
+    taxableAmountCents: "number",
+    nontaxableAmountCents: "number",
+  },
+  rothConversionLotsSpouse: {
+    year: "integer",
+    taxableAmountCents: "number",
+    nontaxableAmountCents: "number",
+  },
+  taxableTiers: { sharePct: "number", basisPct: "number" },
+  acaHouseholdSchedule: { fromYear: "integer", householdSize: "integer" },
+  irmaaLookbackSeedCents: {
+    year: "integer",
+    magiCents: "number",
+    filingStatus: "filingStatus",
+  },
+  educationStudents: {
+    year: "integer",
+    expensesCents: "number",
+    aotcEligible: "boolean",
+  },
+};
+// The RothSavedLike keys that are not optional: a base or
+// effective saved shape missing one is not the shape the
+// type (and every genuine payload) carries. Overrides are
+// a patch, so no key is required there.
+const REPLAY_REQUIRED_FIELDS: readonly string[] = [
+  "birthYearPrimary", "birthYearSpouse", "filingStatus",
+  "pretaxCents", "rothCents", "taxableCents", "hsaCents",
+  "taxableBasisPct", "annualSpendingCents", "retirementAge",
+  "endAge", "expectedReturnPct", "ssPrimaryAnnualCents",
+  "ssPrimaryStartAge", "ssSpouseAnnualCents", "ssSpouseStartAge",
+  "otherOrdinaryCents", "taxExemptInterestCents",
+  "convertedAlreadyCents", "windowStartAge", "windowStopAge",
+  "payTaxFrom", "protectMinTaxableCents", "drawOrder",
+  "spouseSoleBeneficiary", "acaHouseholdSize",
+  "acaHouseholdSchedule", "acaBenchmarkCoupleCents",
+  "acaBenchmarkSingleCents", "inflationPct", "stateRatePct",
+  "heirRatePct",
+];
+// The resolved balances: construction records them explicit
+// in the base and in each effective saved shape (a balance
+// still null at construction priced $0 and is recorded as
+// that $0), so a null base balance in a payload is a
+// doctored record (or a NaN laundered through JSON), never
+// a genuine payload. Overrides keep the null clear — the
+// scenarios list preserves the clear's meaning, and the
+// effective shape beside it shows the explicit $0.
+const REPLAY_RESOLVED_BALANCE_FIELDS: readonly string[] = [
+  "pretaxCents", "rothCents", "taxableCents", "hsaCents",
+];
+const REPLAY_SAVED_KEYS: ReadonlySet<string> = new Set([
+  ...REPLAY_NUMBER_FIELDS,
+  ...REPLAY_BOOLEAN_FIELDS,
+  ...Object.keys(REPLAY_ENUM_FIELDS),
+  ...Object.keys(REPLAY_ARRAY_FIELDS),
+  "ceilings",
+]);
+
+const replayIsPlainObject = (
+  v: unknown,
+): v is Record<string, unknown> =>
+  v !== null &&
+  typeof v === "object" &&
+  !Array.isArray(v) &&
+  Object.getPrototypeOf(v) === Object.prototype;
+const replayIsFiniteNumber = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
+
+const REPLAY_CEILINGS_KEYS: readonly string[] = [
+  "bracketTopPct", "irmaaTierCap", "ltcgZeroCap",
+  "acaCliffCap", "acaCliffCapFamilyOnly", "magiCapCents",
+  "acaCliffBufferCents",
+];
+const REPLAY_ACTUALS_KEYS: readonly string[] = [
+  "taxReturnInterestCents",
+  "taxReturnQualifiedDividendsCents",
+  "taxReturnOrdinaryDividendsCents",
+  "taxReturnYear",
+];
+
+/* Encode one value for the replay payload so construction
+   never throws and never launders garbage into a valid
+   shape (review pass 7, SHOULD-1): a JSON scalar (string,
+   boolean, null, finite number) rides as passed — replay
+   validation refuses it by type where the field forbids
+   it — while a value JSON cannot carry faithfully records
+   a marker string naming what it was: a non-finite number
+   (JSON would launder NaN / Infinity to the null a field
+   may legitimately carry, and replay would then price a
+   run entry validation refused), a BigInt (JSON.stringify
+   throws on it), a function / symbol / undefined (JSON
+   drops it, and the fill would price the absence), or an
+   object / array where a scalar belongs (a cycle among
+   them would throw). The marker is a string in a field
+   whose catalogue type is not a string, so replay refuses
+   the payload naming the field, with the identical payload
+   carried. replayPayloadGarbage is the structural twin for
+   a value that belongs in a structural slot (a non-object
+   base, a non-array scenarios list, a non-object entry):
+   plain data rides recursively, cycles and non-JSON
+   leaves record their markers. */
+function replayPayloadScalar(value: unknown): unknown {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    replayIsFiniteNumber(value)
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return `${String(value)} (not a finite number)`;
+  }
+  if (typeof value === "bigint") {
+    return `${String(value)}n (BigInt, not a finite number)`;
+  }
+  if (value === undefined) return "<undefined>";
+  if (typeof value === "function") return "<function>";
+  if (typeof value === "symbol") return "<symbol>";
+  return Array.isArray(value) ? "<array>" : "<object>";
+}
+function replayPayloadGarbage(
+  value: unknown,
+  seen: Set<object> = new Set(),
+): unknown {
+  if (value === null || typeof value !== "object") {
+    return replayPayloadScalar(value);
+  }
+  if (seen.has(value)) return "<circular>";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = new Array(value.length);
+      for (let i = 0; i < value.length; i++) {
+        out[i] =
+          i in value ? replayPayloadGarbage(value[i], seen) : null;
+      }
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value)) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) out[k] = replayPayloadGarbage(v, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+// Canonicalize one ceilings value for the payload: exactly
+// the ceilings keys, with the priced defaults recorded for
+// absent or null fields — a null or absent bracket / tier /
+// MAGI cap priced as no cap (null), a null or absent boolean
+// priced as off (false, the era modifier included: a JS
+// caller's acaCliffCapFamilyOnly: null is the false
+// compareStrategyFromSaved read). The two optional keys
+// (era modifier, buffer) stay absent when absent. A value
+// that is neither an object nor null is recorded encoded
+// (replayPayloadGarbage) and a garbage-typed field value
+// encoded scalar — entry validation refuses the run, and
+// replay validation refuses the payload by name; only the
+// shapes construction can price are canonicalized.
+function canonicalizeReplayCeilings(value: unknown): unknown {
+  if (!replayIsPlainObject(value)) return replayPayloadGarbage(value);
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(value)) {
+    if (REPLAY_CEILINGS_KEYS.includes(k) && value[k] !== undefined) {
+      out[k] = replayPayloadScalar(value[k]);
+    }
+  }
+  for (const k of ["bracketTopPct", "irmaaTierCap", "magiCapCents"]) {
+    if (out[k] == null) out[k] = null;
+  }
+  for (const k of ["ltcgZeroCap", "acaCliffCap"]) {
+    if (out[k] == null) out[k] = false;
+  }
+  if ("acaCliffCapFamilyOnly" in out && out.acaCliffCapFamilyOnly == null) {
+    out.acaCliffCapFamilyOnly = false;
+  }
+  return out;
+}
+
+// Canonicalize one array field's entries (review pass 6,
+// SHOULD-1): exactly the entry keys, with the priced
+// default recorded for a missing or null entry key where
+// the run prices that default — the same fills the entry
+// snapshot applies before pricing (see
+// snapshotCompareRunInputs), so the payload records the
+// shape that priced, in base, overrides, and effective
+// shapes alike. Per field:
+// - acaHouseholdSchedule / irmaaLookbackSeedCents: an
+//   entry the pricing sanitizer drops (a schedule step
+//   without an integer year 1900–2200 and size 1–20; a
+//   seed without an integer year 1900–2200, a finite
+//   non-negative MAGI, and a known filing status) is not
+//   part of the priced shape and is dropped, never
+//   repaired by guessing a size or a filing status the
+//   run did not price.
+// - educationStudents: an entry with no year prices in
+//   no year and is dropped; absent expenses price $0
+//   (the credit filter drops a non-finite expense) and
+//   an absent AOTC mark prices not-eligible (only an
+//   explicit true is eligible).
+// - rothConversionLotsPrimary / Spouse: an absent year
+//   or amount prices as the year-0 / $0 lot the snapshot
+//   fill records (a null amount already prices $0).
+// - taxableTiers: an absent share prices a 0% share and
+//   a null basis % prices a 0% basis; a MISSING basis %
+//   has no priced default, so it stays missing — entry
+//   validation refuses the run naming the missing key
+//   (review pass 7, SHOULD-1), and replay validation
+//   refuses the payload the same way: consistent
+//   refusals, never a stranded priced payload.
+// A non-object entry in the schedule / seed / education
+// lists prices as no entry and is dropped with the rest;
+// in the lots / tiers lists it is carried encoded —
+// entry validation refuses the run and replay validation
+// refuses the payload by name, neither throws.
+// The transform is idempotent, so base, overrides, and
+// effective shapes canonicalize to the one shape replay
+// rebuilds from the payload's own base and overrides.
+function canonicalizeReplayArrayEntries(
+  field: string,
+  value: unknown,
+): unknown {
+  if (!Array.isArray(value)) return value;
+  const entryKeys = Object.keys(REPLAY_ARRAY_FIELDS[field]!);
+  const out: unknown[] = [];
+  for (const entry of value) {
+    if (!replayIsPlainObject(entry)) {
+      if (
+        field === "acaHouseholdSchedule" ||
+        field === "irmaaLookbackSeedCents" ||
+        field === "educationStudents"
+      ) {
+        continue;
+      }
+      out.push(replayPayloadGarbage(entry));
+      continue;
+    }
+    const e: Record<string, unknown> = {};
+    for (const k of entryKeys) {
+      if (entry[k] !== undefined) e[k] = replayPayloadScalar(entry[k]);
+    }
+    if (field === "acaHouseholdSchedule") {
+      const yearOk =
+        replayIsFiniteNumber(e.fromYear) &&
+        Number.isInteger(e.fromYear) &&
+        e.fromYear >= 1900 &&
+        e.fromYear <= 2200;
+      const sizeOk =
+        replayIsFiniteNumber(e.householdSize) &&
+        Number.isInteger(e.householdSize) &&
+        e.householdSize >= 1 &&
+        e.householdSize <= 20;
+      if (!yearOk || !sizeOk) continue;
+    } else if (field === "irmaaLookbackSeedCents") {
+      const seedOk =
+        replayIsFiniteNumber(e.year) &&
+        Number.isInteger(e.year) &&
+        e.year >= 1900 &&
+        e.year <= 2200 &&
+        replayIsFiniteNumber(e.magiCents) &&
+        e.magiCents >= 0 &&
+        typeof e.filingStatus === "string" &&
+        REPLAY_ENUM_FIELDS.filingStatus!.includes(e.filingStatus);
+      if (!seedOk) continue;
+    } else if (field === "educationStudents") {
+      if (e.year == null) continue;
+      if (e.expensesCents == null) e.expensesCents = 0;
+      e.aotcEligible = e.aotcEligible === true;
+    } else if (
+      field === "rothConversionLotsPrimary" ||
+      field === "rothConversionLotsSpouse"
+    ) {
+      if (e.year == null) e.year = 0;
+      if (e.taxableAmountCents == null) e.taxableAmountCents = 0;
+      if (e.nontaxableAmountCents == null) e.nontaxableAmountCents = 0;
+    } else if (field === "taxableTiers") {
+      if (e.sharePct == null) e.sharePct = 0;
+      if ("basisPct" in e && e.basisPct === null) e.basisPct = 0;
+    }
+    out.push(e);
+  }
+  return out;
+}
+
+// Canonicalize one saved shape for the payload (review pass
+// 5, SHOULD-1; missing-key fills review pass 6, SHOULD-1):
+// keep only the saved-shape keys, in the object's own key
+// order, dropping undefined values (the JSON spelling of
+// absent) and caller extras at every level (the action
+// layer's resolved base is its whole request spread —
+// scenarios / baselineName ride along — and those extras
+// are not part of what priced; nested ceilings and
+// array-entry extras likewise). In base and effective
+// shapes a missing required key records the null it priced
+// as (the plan builder's defaults read absent and null
+// alike), and the four resolved balances record the
+// explicit $0 a still-null or missing balance priced as;
+// in an overrides patch no key is filled — an absent key
+// inherits, and a null balance clear is preserved exactly.
+// Array entries canonicalize to their priced defaults
+// (canonicalizeReplayArrayEntries), and garbage values
+// record encoded. For a shape that passed entry
+// validation the result is exactly the shape replay
+// validation accepts, so a genuine payload replays to an
+// identical payload — a merged shape
+// with no primary birth year included: its birthYearPrimary
+// records null, and replay re-derives the run's own
+// birth-year refusal.
+function canonicalizeReplaySavedShape<T extends object>(
+  obj: T,
+  mode: "base" | "saved" | "overrides",
+): T {
+  // A shape that is not a plain object at all (a null or
+  // array base, a null overrides patch) records encoded:
+  // entry validation refuses the run, replay validation
+  // refuses the payload naming the shape, and construction
+  // never throws reading keys off it.
+  if (!replayIsPlainObject(obj)) {
+    return replayPayloadGarbage(obj) as T;
+  }
+  const src = obj as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(src)) {
+    if (!REPLAY_SAVED_KEYS.has(k) || src[k] === undefined) continue;
+    const value = src[k];
+    if (k === "ceilings") {
+      out[k] = canonicalizeReplayCeilings(value);
+    } else if (k in REPLAY_ARRAY_FIELDS) {
+      out[k] = Array.isArray(value)
+        ? canonicalizeReplayArrayEntries(k, value)
+        : replayPayloadGarbage(value);
+    } else {
+      out[k] = replayPayloadScalar(value);
+    }
+  }
+  if (mode !== "overrides") {
+    for (const k of REPLAY_RESOLVED_BALANCE_FIELDS) {
+      if (out[k] == null) out[k] = 0;
+    }
+    for (const k of REPLAY_REQUIRED_FIELDS) {
+      if (!(k in out)) out[k] = null;
+    }
+  }
+  return out as T;
+}
+
+// Canonicalize the stored tax-return actuals for the
+// payload: exactly the four stored fields, an absent or
+// undefined line recorded as the null the fallback
+// derivation read it as. Null stays null.
+function canonicalizeReplayActuals(
+  actuals: RothTaxReturnStored | null,
+): RothTaxReturnStored | null {
+  if (actuals === null) return null;
+  if (!replayIsPlainObject(actuals)) {
+    return replayPayloadGarbage(actuals) as RothTaxReturnStored;
+  }
+  const src = actuals as Record<string, unknown>;
+  return Object.fromEntries(
+    REPLAY_ACTUALS_KEYS.map((k) => [
+      k,
+      src[k] === undefined ? null : replayPayloadScalar(src[k]),
+    ]),
+  ) as RothTaxReturnStored;
+}
+
+/* Snapshot the compare run's inputs at entry (review pass
+   6, SHOULD-2): the base, the scenarios, and the stored
+   tax-return actuals are deep-cloned ONCE, before anything
+   prices, and the run prices and builds its replay payload
+   from the snapshot only. Every own enumerable property is
+   read exactly once — a getter or proxy presenting one
+   value to the snapshot cannot present another to pricing
+   or to the payload record, so a changing getter replays
+   exact instead of stranding the payload against a merged
+   shape priced from a different read. The clone is plain
+   data where the input is: nested objects and arrays clone
+   recursively (shared references and cycles preserved
+   through one memo across all three inputs, so a shape
+   shared between base and overrides is read once), while
+   primitives and functions ride as passed — a toJSON
+   function is never invoked by the clone, and payload
+   construction canonicalizes it away exactly as before.
+   Non-enumerable and symbol keys are not carried, matching
+   the spread / Object.keys reads pricing always made.
+   The snapshot then takes the missing-key fills pricing
+   reads (review pass 6, SHOULD-1): the base's missing
+   required keys fill with the null (balances the $0) they
+   price as, array entries in the base and in each
+   overrides patch fill with their priced defaults
+   (canonicalizeReplayArrayEntries — the one transform
+   payload construction applies, so what prices is what
+   the payload records), and partial actuals fill their
+   absent lines null. An overrides patch fills no top-level
+   key: an absent key still inherits the base. */
+function snapshotCompareRunInputs(
+  base: RothCompareBaseSaved,
+  scenarios: { name: string; overrides: RothCompareOverrides }[],
+  taxReturnActuals: RothTaxReturnStored | null,
+): {
+  base: RothCompareBaseSaved;
+  scenarios: { name: string; overrides: RothCompareOverrides }[];
+  taxReturnActuals: RothTaxReturnStored | null;
+} {
+  const memo = new Map<object, unknown>();
+  const clone = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    const seen = memo.get(value);
+    if (seen !== undefined) return seen;
+    if (Array.isArray(value)) {
+      const out: unknown[] = new Array(value.length);
+      memo.set(value, out);
+      for (const k of Object.keys(value)) {
+        Object.defineProperty(out, k, {
+          value: clone((value as unknown as Record<string, unknown>)[k]),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out;
+    }
+    const out: Record<string, unknown> = {};
+    memo.set(value, out);
+    for (const k of Object.keys(value)) {
+      Object.defineProperty(out, k, {
+        value: clone((value as Record<string, unknown>)[k]),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  };
+  const fillSavedShape = (
+    shape: unknown,
+    mode: "base" | "overrides",
+  ): void => {
+    if (shape === null || typeof shape !== "object" || Array.isArray(shape)) {
+      return;
+    }
+    const rec = shape as Record<string, unknown>;
+    for (const k of Object.keys(REPLAY_ARRAY_FIELDS)) {
+      if (Array.isArray(rec[k])) {
+        rec[k] = canonicalizeReplayArrayEntries(k, rec[k]);
+      }
+    }
+    if (mode === "base") {
+      for (const k of REPLAY_RESOLVED_BALANCE_FIELDS) {
+        if (rec[k] === undefined) rec[k] = 0;
+      }
+      for (const k of REPLAY_REQUIRED_FIELDS) {
+        if (rec[k] === undefined) rec[k] = null;
+      }
+    }
+  };
+  const baseSnapshot = clone(base) as RothCompareBaseSaved;
+  fillSavedShape(baseSnapshot, "base");
+  const scenariosSnapshot = clone(scenarios) as {
+    name: string;
+    overrides: RothCompareOverrides;
+  }[];
+  if (Array.isArray(scenariosSnapshot)) {
+    for (const s of scenariosSnapshot) {
+      if (s !== null && typeof s === "object") {
+        fillSavedShape(s.overrides, "overrides");
+      }
+    }
+  }
+  const actualsSnapshot = clone(taxReturnActuals) as RothTaxReturnStored | null;
+  if (
+    actualsSnapshot !== null &&
+    typeof actualsSnapshot === "object" &&
+    !Array.isArray(actualsSnapshot)
+  ) {
+    const rec = actualsSnapshot as Record<string, unknown>;
+    for (const k of REPLAY_ACTUALS_KEYS) {
+      if (rec[k] === undefined) rec[k] = null;
+    }
+  }
+  return {
+    base: baseSnapshot,
+    scenarios: scenariosSnapshot,
+    taxReturnActuals: actualsSnapshot,
+  };
+}
+
+/* Entry validation (review pass 7, SHOULD-1): the snapshot
+   is validated against the same field catalogue replay
+   validation enforces, before anything prices. Replay
+   validation was strict while entry pricing was not, so a
+   garbage-typed direct-engine call — a string spending, an
+   alien draw order, a non-finite balance — priced figures
+   (coerced, defaulted, or NaN-laundered) whose payload
+   replay then refused: a stranded priced run, or worse a
+   silently mispriced one, and the null-entry / non-array
+   shapes threw outright. Now those shapes refuse ok:false
+   at entry, nothing priced, with the payload recording the
+   garbage encoded (replayPayloadScalar / Garbage) so
+   replay refuses the same payload naming the defect, the
+   identical payload carried — consistent refusals, never a
+   throw, never a silent misprice.
+   The entry check is the catalogue with the priced-default
+   allowances construction canonicalizes exactly, and only
+   those: a missing required key (the snapshot filled the
+   null / $0 it prices as), a null resolved balance (the
+   explicit $0), a partial ceilings object (absent or null
+   fields price their defaults), partial array entries the
+   snapshot filled, entries the pricing sanitizer drops
+   (already dropped by the snapshot fill), a year-less
+   education entry (dropped), an AOTC mark that is not
+   exactly true (not-eligible — the snapshot coerced it),
+   caller extras at every level (dropped from the record),
+   and undefined anywhere a key may be absent (the JSON
+   spelling of absent). Everything else the catalogue
+   forbids refuses: a number field that is not a finite
+   number or null, a boolean field that is not a boolean
+   or null, an enum outside its fixed set, a ceilings or
+   array field that is neither its object / array nor
+   null, an array entry that is not a plain object or
+   whose fields are garbage-typed (a fractional or string
+   lot / education year, string tier percentages, a tier
+   with no basis percentage), a base or overrides patch
+   that is not a plain object, a scenarios list that is
+   not an array of { name: string, overrides: object },
+   a baseline that is neither a string nor null, a
+   startYear that is not a finite number, tax-return
+   actuals that are neither null nor the four stored
+   fields at their types (the year an integer or null),
+   and a provenance object whose stamps are not
+   both-null-or-both-set and well-formed
+   (apiContractVersion an integer, engineVersion a
+   non-empty string — an omitted or null provenance, or
+   one whose stamps are both absent or null, records
+   both stamps null, unasserted, as before; a partial
+   one — exactly one stamp present — refuses, recording
+   the missing stamp null, so replay validation refuses
+   the mixed-null pair with the identical payload
+   whether or not expected stamps are supplied, review
+   pass 10 SHOULD-1). No range check beyond the catalogue:
+   a finite, correctly-typed value prices exactly as it
+   priced before, however extreme. */
+function compareEntrySavedDefect(
+  value: unknown,
+  path: string,
+): string | null {
+  if (!replayIsPlainObject(value)) {
+    return `${path} is not an object — it carries the saved shape as a plain object`;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if (!REPLAY_SAVED_KEYS.has(k) || v === undefined) continue;
+    const at = `${path}.${k}`;
+    if (REPLAY_NUMBER_FIELDS.has(k)) {
+      if (v !== null && !replayIsFiniteNumber(v)) {
+        return `${at} is neither a finite number nor null`;
+      }
+    } else if (REPLAY_BOOLEAN_FIELDS.has(k)) {
+      if (v !== null && typeof v !== "boolean") {
+        return `${at} is neither a boolean nor null`;
+      }
+    } else if (k in REPLAY_ENUM_FIELDS) {
+      const allowed = REPLAY_ENUM_FIELDS[k]!;
+      if (
+        v !== null &&
+        !(typeof v === "string" && allowed.includes(v))
+      ) {
+        return `${at} is not one of ${allowed.join(" / ")} or null`;
+      }
+    } else if (k in REPLAY_ARRAY_FIELDS) {
+      if (v === null) continue;
+      if (!Array.isArray(v)) return `${at} is neither an array nor null`;
+      const entryShape = REPLAY_ARRAY_FIELDS[k]!;
+      for (let i = 0; i < v.length; i++) {
+        const entry: unknown = v[i];
+        if (!replayIsPlainObject(entry)) {
+          return `${at}[${i}] is not an object — each entry is a plain { ${Object.keys(entryShape).join(", ")} } object`;
+        }
+        for (const [ek, kind] of Object.entries(entryShape)) {
+          if (!(ek in entry)) {
+            return `${at}[${i}].${ek} is missing — each entry carries every field, and this one has no priced default`;
+          }
+          const ev = entry[ek];
+          const ok =
+            kind === "number"
+              ? replayIsFiniteNumber(ev)
+              : kind === "integer"
+                ? replayIsFiniteNumber(ev) && Number.isInteger(ev)
+                : kind === "boolean"
+                  ? typeof ev === "boolean"
+                  : typeof ev === "string" &&
+                    REPLAY_ENUM_FIELDS.filingStatus!.includes(ev);
+          if (!ok) return `${at}[${i}].${ek} is not a valid ${kind}`;
+        }
+      }
+    } else if (k === "ceilings") {
+      if (v === null) continue;
+      if (!replayIsPlainObject(v)) {
+        return `${at} is neither an object nor null`;
+      }
+      for (const ck of [
+        "bracketTopPct", "irmaaTierCap", "magiCapCents",
+        "acaCliffBufferCents",
+      ]) {
+        if (
+          ck in v &&
+          v[ck] !== undefined &&
+          v[ck] !== null &&
+          !replayIsFiniteNumber(v[ck])
+        ) {
+          return `${at}.${ck} is neither a finite number nor null`;
+        }
+      }
+      for (const ck of ["ltcgZeroCap", "acaCliffCap", "acaCliffCapFamilyOnly"]) {
+        if (
+          ck in v &&
+          v[ck] !== undefined &&
+          v[ck] !== null &&
+          typeof v[ck] !== "boolean"
+        ) {
+          return `${at}.${ck} is not a boolean`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function compareEntryActualsDefect(value: unknown): string | null {
+  if (value === null) return null;
+  if (!replayIsPlainObject(value)) {
+    return "taxReturnActuals is neither null nor an object — it carries the stored tax-return actuals as a plain object, or null";
+  }
+  for (const k of [
+    "taxReturnInterestCents",
+    "taxReturnQualifiedDividendsCents",
+    "taxReturnOrdinaryDividendsCents",
+  ]) {
+    const v = value[k];
+    if (v !== undefined && v !== null && !replayIsFiniteNumber(v)) {
+      return `taxReturnActuals.${k} is neither a finite number nor null`;
+    }
+  }
+  const year = value.taxReturnYear;
+  if (
+    year !== undefined &&
+    year !== null &&
+    !(replayIsFiniteNumber(year) && Number.isInteger(year))
+  ) {
+    return "taxReturnActuals.taxReturnYear is neither an integer year nor null";
+  }
+  return null;
+}
+
+// Snapshot the caller's provenance stamps into locals once
+// (a getter presenting one stamp to validation and another
+// to the record cannot strand the payload), and name any
+// malformed stamp. Provenance is both-null-or-both-set
+// (review pass 10, SHOULD-1): an absent or null
+// provenance, or an object whose stamps are both absent
+// or null, records both stamps null — the unasserted
+// pure-caller shape replay accepts; a partial provenance
+// (exactly one stamp present, or a non-object such as an
+// integer) refuses at entry and records the missing stamp
+// null, so the payload carries a mixed-null pair replay
+// validation refuses — with or without expected stamps,
+// the identical payload carried — instead of pricing a
+// run entry validation refused. (Recording the missing
+// stamp as a "<missing>" marker stranded it: the marker
+// is a non-empty string, so replay priced it as an engine
+// stamp when no expected stamps were supplied.)
+function snapshotCompareProvenance(provenance: unknown): {
+  stamps: { apiContractVersion: unknown; engineVersion: unknown } | null;
+  defect: string | null;
+} {
+  if (provenance === null || provenance === undefined) {
+    return { stamps: null, defect: null };
+  }
+  if (typeof provenance !== "object" || Array.isArray(provenance)) {
+    return {
+      stamps: {
+        apiContractVersion: replayPayloadScalar(provenance),
+        engineVersion: null,
+      },
+      defect:
+        "provenance is not an object — it carries { apiContractVersion, engineVersion } stamps, or null",
+    };
+  }
+  let apiContractVersion: unknown;
+  let engineVersion: unknown;
+  try {
+    apiContractVersion = (
+      provenance as Record<string, unknown>
+    ).apiContractVersion;
+    engineVersion = (provenance as Record<string, unknown>).engineVersion;
+  } catch {
+    return {
+      stamps: {
+        apiContractVersion: "<unreadable>",
+        engineVersion: null,
+      },
+      defect: "provenance stamps could not be read",
+    };
+  }
+  if (
+    (apiContractVersion === null || apiContractVersion === undefined) &&
+    (engineVersion === null || engineVersion === undefined)
+  ) {
+    return { stamps: null, defect: null };
+  }
+  const stamps = {
+    apiContractVersion: apiContractVersion ?? null,
+    engineVersion: engineVersion ?? null,
+  };
+  if (
+    !(
+      replayIsFiniteNumber(apiContractVersion) &&
+      Number.isInteger(apiContractVersion)
+    )
+  ) {
+    return {
+      stamps,
+      defect: "provenance.apiContractVersion is not an integer",
+    };
+  }
+  if (
+    !(
+      typeof engineVersion === "string" && engineVersion.length > 0
+    )
+  ) {
+    return {
+      stamps,
+      defect: "provenance.engineVersion is not a non-empty string",
+    };
+  }
+  return { stamps, defect: null };
+}
+
+function compareEntryDefect(args: {
+  base: unknown;
+  scenarios: unknown;
+  baselineName: unknown;
+  startYear: unknown;
+  taxReturnActuals: unknown;
+  provenanceDefect: string | null;
+}): string | null {
+  if (!replayIsFiniteNumber(args.startYear)) {
+    return "startYear is not a finite number — it carries the year the run prices from";
+  }
+  if (
+    args.baselineName !== null &&
+    args.baselineName !== undefined &&
+    typeof args.baselineName !== "string"
+  ) {
+    return "baselineName is neither a string nor null";
+  }
+  if (!Array.isArray(args.scenarios)) {
+    return "scenarios is not an array — it carries the run's scenarios array";
+  }
+  for (let s = 0; s < args.scenarios.length; s++) {
+    const scenario: unknown = args.scenarios[s];
+    const at = `scenarios[${s}]`;
+    if (!replayIsPlainObject(scenario)) {
+      return `${at} is not an object — each scenario is a plain { name, overrides } object`;
+    }
+    if (typeof scenario.name !== "string") {
+      return `${at}.name is not a string — each scenario carries its name as a string`;
+    }
+    const overrides = compareEntrySavedDefect(
+      scenario.overrides,
+      `${at}.overrides`,
+    );
+    if (overrides) return overrides;
+  }
+  const base = compareEntrySavedDefect(args.base, "base");
+  if (base) return base;
+  const actuals = compareEntryActualsDefect(args.taxReturnActuals);
+  if (actuals) return actuals;
+  return args.provenanceDefect;
+}
+
+function buildCompareReplayPayload(args: {
+  base: RothCompareBaseSaved;
+  scenarios: { name: string; overrides: RothCompareOverrides }[];
+  baselineName: string | null;
+  startYear: number;
+  taxReturnActuals: RothTaxReturnStored | null;
+  provenance?: {
+    apiContractVersion: unknown;
+    engineVersion: unknown;
+  } | null;
+  // One merged effective saved shape per scenario, in order
+  // — on a refused run too (the merged shape exists whether
+  // or not the scenario could price).
+  effective: readonly { name: string; saved: RothCompareBaseSaved }[];
+}): RothCompareReplayPayload {
+  // The stamps arrive already snapshotted into locals by
+  // the caller (snapshotCompareProvenance — read exactly
+  // once, so a getter cannot present one stamp to
+  // validation and another to the record); a garbage stamp
+  // records encoded, so replay refuses it by name.
+  const provenance = args.provenance ?? null;
+  const apiContractVersion =
+    provenance === null
+      ? null
+      : replayPayloadScalar(provenance.apiContractVersion ?? null);
+  const engineVersion =
+    provenance === null
+      ? null
+      : replayPayloadScalar(provenance.engineVersion ?? null);
+  // A garbage scenarios list or entry records encoded, a
+  // missing name / overrides key stays missing: entry
+  // validation refuses the run, replay validation refuses
+  // the payload naming the shape, and construction never
+  // throws mapping over it.
+  const scenariosPayload = Array.isArray(args.scenarios)
+    ? args.scenarios.map((s) => {
+        if (!replayIsPlainObject(s)) return replayPayloadGarbage(s);
+        const out: Record<string, unknown> = {};
+        if ("name" in s) out.name = replayPayloadScalar(s.name);
+        if ("overrides" in s) {
+          out.overrides = canonicalizeReplaySavedShape(
+            s.overrides as RothCompareOverrides,
+            "overrides",
+          );
+        }
+        return out;
+      })
+    : replayPayloadGarbage(args.scenarios);
+  const payload = {
+    payloadVersion: 1,
+    base: canonicalizeReplaySavedShape(args.base, "base"),
+    scenarios: scenariosPayload,
+    baselineName: replayPayloadScalar(args.baselineName ?? null),
+    startYear: replayPayloadScalar(args.startYear),
+    taxReturnActuals: canonicalizeReplayActuals(args.taxReturnActuals),
+    provenance: {
+      apiContractVersion,
+      engineVersion,
+      lawYear: CURRENT_LAW.year,
+      lawYearsAvailable: TAX_LAW_YEARS.map((l) => l.year),
+    },
+    effectiveInputs: args.effective.map((e) => ({
+      name: replayPayloadScalar(e.name),
+      saved: canonicalizeReplaySavedShape(e.saved, "saved"),
+    })),
+  };
+  // JSON deep-clone: the payload is plain serializable data
+  // by construction, and no reference to a caller's object
+  // survives into it.
+  return JSON.parse(JSON.stringify(payload)) as RothCompareReplayPayload;
+}
+
+/* Re-price a compare run from its replay payload, without
+   laundering stamps (review pass 1, SHOULD-2; shape
+   validation review passes 2-4, SHOULD-1/2, NICE-1;
+   construction-vs-validation and clone-first review pass 5,
+   SHOULD-1/2):
+   - Clone first, from the scan. The payload must be plain
+     JSON data — plain objects (Object.prototype), arrays,
+     strings, booleans, null, and finite numbers, with no
+     accessor properties, no symbol or non-enumerable keys,
+     no __proto__ / constructor / prototype keys, and no
+     cycles. The scan reads property descriptors and builds
+     the clone from the descriptor values before anything
+     serializes the caller's object: JSON.stringify never
+     runs on it, so accessors, toJSON, and proxy get traps
+     are never invoked (a proxy whose descriptors present
+     plain JSON data replays as that data). Anything else (a
+     function, undefined, a BigInt, NaN, a class instance, a
+     getter, a proxy whose descriptor reads throw) refuses
+     ok:false, nothing priced, never throws, and the refusal
+     carries a sanitized placeholder — never a raw clone
+     that silently dropped the offending values — with the
+     reason saying so. A non-object payload (null, an array,
+     a primitive) likewise carries the placeholder.
+     Validation and pricing then read only the scanned
+     clone, never the caller's object; a shape defect in
+     plain JSON data carries that clone unchanged.
+   - The clone's shape is validated exactly as documented
+     in the replay-payload semantics: exact key sets at
+     every level, the saved-shape field catalogue above
+     for base / overrides / effective saved shapes (unknown
+     keys refuse; required keys present outside overrides;
+     the base's resolved balances explicit numbers, as
+     construction records them), a finite startYear (the
+     year the run priced from, whatever finite year the
+     direct engine was handed — replay never re-derives
+     it), scenario names as strings matched to their
+     effective inputs by position (empty and duplicate names
+     price exactly as the run priced them — the action
+     boundary already admits duplicates, and refusing them
+     here would strand a genuine payload; the baseline is
+     the first scenario of its name, as in the run),
+     effectiveInputs matching the scenarios in count, order,
+     and name with each saved shape equal to the merged
+     shape the base and overrides rebuild, tax-return
+     actuals null or exactly the four stored fields, and a
+     well-formed provenance block whose contract/engine
+     stamps are both null or both set — a mixed-null pair
+     (one stamp null, the other set) refuses here, before
+     any expected-stamps comparison, so a partial-
+     provenance entry refusal replays as a consistent
+     refusal with the identical payload whether or not
+     expected stamps are supplied (review pass 10,
+     SHOULD-1). Any defect refuses in
+     the same ok:false shape, nothing priced, the reason
+     naming the defect.
+   - A refused run's payload replays to a consistent
+     refusal with the identical payload: an empty scenarios
+     list, a baseline naming no scenario, and a merged shape
+     with no primary birth year all pass shape validation
+     (construction records one effective shape per scenario
+     on a refused run too, missing required keys filled with
+     the null they priced as) and the repricing re-derives
+     the run's own ok:false reason. A run refused at entry
+     validation (review pass 7) refuses here in shape
+     validation, naming the recorded defect; a run refused
+     on its non-finite guard, or one whose pricing failed
+     inside the engine, reprices into the same refusal.
+   - The payload's law stamps are validated against the
+     law tables this module prices with (CURRENT_LAW /
+     TAX_LAW_YEARS). A mismatch refuses: ok:false, a
+     reason naming the mismatch, nothing priced — repricing
+     under different law than the payload records would
+     silently produce different figures under the old
+     record's name. This is stamps-vs-stamps validation
+     only: it cannot detect a content change inside a law
+     row that keeps the same year stamps. The guard against
+     that is the engine stamp — a law-content change ships
+     under a new engineVersion, and the expected-stamps
+     check below is what catches it.
+   - The caller may supply the contract/engine stamps it
+     expects the payload to carry. They are snapshotted
+     into locals exactly once, and the snapshot is both
+     what validation compares and what the repriced payload
+     records, so a getter presenting one stamp to
+     validation and another to the record cannot launder a
+     stamp. When the snapshot differs from the payload's,
+     the replay likewise refuses. When it matches, the
+     replay reprices exactly and the returned payload is
+     identical to the one replayed (a replay of a replay is
+     stable).
+   - When no expected stamps are supplied, the replay
+     reprices under the validated current law, but the
+     returned payload restamps apiContractVersion and
+     engineVersion null: this module holds neither
+     constant, and carrying the payload's old stamps onto
+     new pricing would present them as current. The law
+     stamps on the returned payload are the current ones
+     (equal to the validated payload's). */
+export type RothCompareReplayExpectedProvenance = {
+  apiContractVersion: number;
+  engineVersion: string;
+};
+
+export function replayRothCompare(
+  payload: RothCompareReplayPayload,
+  expectedProvenance?: RothCompareReplayExpectedProvenance | null,
+): RothCompareResult {
+  // The sanitized placeholder a refusal carries when no
+  // scanned clone exists (see header), so the refusal
+  // itself always serializes.
+  const placeholder = (): RothCompareReplayPayload => ({
+    payloadVersion: 1,
+    base: {} as RothCompareBaseSaved,
+    scenarios: [],
+    baselineName: null,
+    startYear: 0,
+    taxReturnActuals: null,
+    provenance: {
+      apiContractVersion: null,
+      engineVersion: null,
+      lawYear: CURRENT_LAW.year,
+      lawYearsAvailable: TAX_LAW_YEARS.map((l) => l.year),
+    },
+    effectiveInputs: [],
+  });
+  const refuse = (
+    reason: string,
+    carried: RothCompareReplayPayload,
+    carriedIsPlaceholder = false,
+  ): RothCompareResult => ({
+    ok: false,
+    reason: carriedIsPlaceholder
+      ? `${reason} The refused payload was not plain JSON data, so replayPayload carries a sanitized placeholder instead of the payload as passed.`
+      : reason,
+    baselineName: null,
+    scenarios: [],
+    winnerByNetCost: null,
+    winnerByEndingWealth: null,
+    winnerQualified: false,
+    excludedInvalidWinner: null,
+    winnersDiffer: false,
+    replayPayload: carried,
+  });
+
+  // A non-object payload is not a replay record at all, and
+  // carries the placeholder, never a raw clone of itself.
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return refuse(
+      "Replay refused: the payload is not an object — a replay payload is the JSON record a runRothCompare response carried. Nothing was priced.",
+      placeholder(),
+      true,
+    );
+  }
+
+  // Clone first: scan the payload's descriptors and build
+  // the clone from the descriptor values. Nothing
+  // serializes the caller's object, so accessors, toJSON,
+  // and proxy get traps are never invoked; a proxy whose
+  // descriptor reads throw is refused by the catch.
+  type ScanOutcome =
+    | { ok: true; value: unknown }
+    | { ok: false; defect: string };
+  const scanned = ((): ScanOutcome => {
+    const ancestors = new Set<object>();
+    const scan = (v: unknown, path: string, depth: number): ScanOutcome => {
+      if (depth > 64) {
+        return { ok: false, defect: `${path} is nested too deeply to be a replay payload` };
+      }
+      if (v === null || typeof v === "string" || typeof v === "boolean") {
+        return { ok: true, value: v };
+      }
+      if (typeof v === "number") {
+        return Number.isFinite(v)
+          ? { ok: true, value: v }
+          : { ok: false, defect: `${path} is ${String(v)}, not a finite JSON number` };
+      }
+      if (typeof v !== "object") {
+        return { ok: false, defect: `${path} is ${typeof v}, not JSON data` };
+      }
+      if (ancestors.has(v)) {
+        return { ok: false, defect: `${path} is circular, not JSON data` };
+      }
+      const isArray = Array.isArray(v);
+      const proto: unknown = Object.getPrototypeOf(v);
+      if (isArray ? proto !== Array.prototype : proto !== Object.prototype) {
+        return {
+          ok: false,
+          defect: `${path} is not a plain ${isArray ? "array" : "object"}, not JSON data`,
+        };
+      }
+      if (Object.getOwnPropertySymbols(v).length > 0) {
+        return { ok: false, defect: `${path} carries symbol keys, not JSON data` };
+      }
+      ancestors.add(v);
+      try {
+        if (isArray) {
+          // The length from its descriptor, never a get: a
+          // proxy get trap is not invoked for it either.
+          const lengthDesc = Object.getOwnPropertyDescriptor(v, "length");
+          const length = lengthDesc?.value as number;
+          // No holes and no extra properties beside the
+          // indices (enumerable or not).
+          for (const k of Object.getOwnPropertyNames(v)) {
+            if (k === "length") continue;
+            const desc = Object.getOwnPropertyDescriptor(v, k);
+            if (!desc || !("value" in desc)) {
+              return {
+                ok: false,
+                defect: `${path}.${k} is an accessor property, not JSON data`,
+              };
+            }
+            if (!desc.enumerable) {
+              return {
+                ok: false,
+                defect: `${path}.${k} is a non-enumerable property, not JSON data`,
+              };
+            }
+            const index = Number(k);
+            if (!Number.isInteger(index) || index < 0 || index >= length || String(index) !== k) {
+              return {
+                ok: false,
+                defect: `${path} is a sparse array or carries extra properties, not JSON data`,
+              };
+            }
+          }
+          if (Object.keys(v).length !== length) {
+            return {
+              ok: false,
+              defect: `${path} is a sparse array or carries extra properties, not JSON data`,
+            };
+          }
+          const out: unknown[] = new Array(length);
+          for (let i = 0; i < length; i++) {
+            const desc = Object.getOwnPropertyDescriptor(v, String(i));
+            if (!desc || !("value" in desc) || !desc.enumerable) {
+              return {
+                ok: false,
+                defect: `${path} is a sparse array or carries extra properties, not JSON data`,
+              };
+            }
+            const inner = scan(desc.value, `${path}[${i}]`, depth + 1);
+            if (!inner.ok) return inner;
+            out[i] = inner.value;
+          }
+          return { ok: true, value: out };
+        }
+        const out: Record<string, unknown> = {};
+        for (const k of Object.getOwnPropertyNames(v)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") {
+            return {
+              ok: false,
+              defect: `${path}.${k} is not a key a replay payload carries`,
+            };
+          }
+          const desc = Object.getOwnPropertyDescriptor(v, k);
+          if (!desc || !("value" in desc)) {
+            return {
+              ok: false,
+              defect: `${path}.${k} is an accessor property, not JSON data`,
+            };
+          }
+          if (!desc.enumerable) {
+            return {
+              ok: false,
+              defect: `${path}.${k} is a non-enumerable property, not JSON data`,
+            };
+          }
+          const inner = scan(desc.value, `${path}.${k}`, depth + 1);
+          if (!inner.ok) return inner;
+          out[k] = inner.value;
+        }
+        return { ok: true, value: out };
+      } finally {
+        ancestors.delete(v);
+      }
+    };
+    try {
+      return scan(payload, "payload", 0);
+    } catch {
+      return {
+        ok: false,
+        defect: "the payload could not be read as JSON data (reading it threw)",
+      };
+    }
+  })();
+  if (!scanned.ok) {
+    return refuse(
+      `Replay refused: ${scanned.defect}. Nothing was priced.`,
+      placeholder(),
+      true,
+    );
+  }
+  // The scanned clone every check and the pricing below
+  // read, and the payload a shape refusal carries unchanged.
+  const clone = scanned.value as RothCompareReplayPayload;
+  const defect = (what: string): RothCompareResult =>
+    refuse(`Replay refused: ${what} Nothing was priced.`, clone);
+  const raw = clone as unknown as Record<string, unknown>;
+
+  const exactKeys = (
+    obj: Record<string, unknown>,
+    allowed: readonly string[],
+    path: string,
+  ): string | null => {
+    for (const k of Object.keys(obj)) {
+      if (!allowed.includes(k)) return `${path}.${k} is not a key ${path} carries`;
+    }
+    for (const k of allowed) {
+      if (!(k in obj)) return `${path}.${k} is missing`;
+    }
+    return null;
+  };
+
+  // One saved shape (base, one overrides patch, or one
+  // effective saved shape) against the field catalogue.
+  const savedDefect = (
+    v: unknown,
+    path: string,
+    mode: "base" | "saved" | "overrides",
+  ): string | null => {
+    if (!replayIsPlainObject(v)) {
+      return `${path} is missing or is not an object — it carries the saved shape as a plain object`;
+    }
+    for (const k of Object.keys(v)) {
+      if (!REPLAY_SAVED_KEYS.has(k)) {
+        return `${path}.${k} is not a saved-shape field`;
+      }
+    }
+    if (mode !== "overrides") {
+      for (const k of REPLAY_REQUIRED_FIELDS) {
+        if (!(k in v)) return `${path}.${k} is missing — a saved shape carries every required field`;
+      }
+    }
+    if (mode === "base") {
+      for (const k of REPLAY_RESOLVED_BALANCE_FIELDS) {
+        if (!replayIsFiniteNumber(v[k])) {
+          return `${path}.${k} is not an explicit finite number — construction records a resolved balance explicit (a still-null balance as the $0 it priced as), so a null base balance is a doctored record (or a NaN laundered through JSON)`;
+        }
+      }
+    }
+    for (const [k, value] of Object.entries(v)) {
+      const at = `${path}.${k}`;
+      if (REPLAY_NUMBER_FIELDS.has(k)) {
+        if (value !== null && !replayIsFiniteNumber(value)) {
+          return `${at} is neither a finite number nor null`;
+        }
+      } else if (REPLAY_BOOLEAN_FIELDS.has(k)) {
+        if (value !== null && typeof value !== "boolean") {
+          return `${at} is neither a boolean nor null`;
+        }
+      } else if (k in REPLAY_ENUM_FIELDS) {
+        const allowed = REPLAY_ENUM_FIELDS[k]!;
+        if (value !== null && !(typeof value === "string" && allowed.includes(value))) {
+          return `${at} is not one of ${allowed.join(" / ")} or null`;
+        }
+      } else if (k in REPLAY_ARRAY_FIELDS) {
+        if (value === null) continue;
+        if (!Array.isArray(value)) return `${at} is neither an array nor null`;
+        const entryShape = REPLAY_ARRAY_FIELDS[k]!;
+        for (let i = 0; i < value.length; i++) {
+          const entry: unknown = value[i];
+          if (!replayIsPlainObject(entry)) {
+            return `${at}[${i}] is not an object — each entry is a plain { ${Object.keys(entryShape).join(", ")} } object`;
+          }
+          const keys = exactKeys(entry, Object.keys(entryShape), `${at}[${i}]`);
+          if (keys) return keys;
+          for (const [ek, kind] of Object.entries(entryShape)) {
+            const ev = entry[ek];
+            const ok =
+              kind === "number"
+                ? replayIsFiniteNumber(ev)
+                : kind === "integer"
+                  ? replayIsFiniteNumber(ev) && Number.isInteger(ev)
+                  : kind === "boolean"
+                    ? typeof ev === "boolean"
+                    : typeof ev === "string" &&
+                      REPLAY_ENUM_FIELDS.filingStatus!.includes(ev);
+            if (!ok) return `${at}[${i}].${ek} is not a valid ${kind}`;
+          }
+        }
+      } else if (k === "ceilings") {
+        if (value === null) continue;
+        if (!replayIsPlainObject(value)) {
+          return `${at} is neither an object nor null`;
+        }
+        for (const ck of Object.keys(value)) {
+          if (!REPLAY_CEILINGS_KEYS.includes(ck)) {
+            return `${at}.${ck} is not a ceilings field`;
+          }
+        }
+        for (const ck of [
+          "bracketTopPct", "irmaaTierCap", "ltcgZeroCap",
+          "acaCliffCap", "magiCapCents",
+        ]) {
+          if (!(ck in value)) return `${at}.${ck} is missing — a ceilings object carries every required field`;
+        }
+        for (const ck of ["bracketTopPct", "irmaaTierCap", "magiCapCents", "acaCliffBufferCents"]) {
+          if (ck in value && value[ck] !== null && !replayIsFiniteNumber(value[ck])) {
+            return `${at}.${ck} is neither a finite number nor null`;
+          }
+        }
+        for (const ck of ["ltcgZeroCap", "acaCliffCap", "acaCliffCapFamilyOnly"]) {
+          if (ck in value && typeof value[ck] !== "boolean") {
+            return `${at}.${ck} is not a boolean`;
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const topKeys = exactKeys(
+    raw,
+    [
+      "payloadVersion", "base", "scenarios", "baselineName",
+      "startYear", "taxReturnActuals", "provenance",
+      "effectiveInputs",
+    ],
+    "payload",
+  );
+  if (topKeys) return defect(`${topKeys}.`);
+  if (raw.payloadVersion !== 1) {
+    return defect(
+      `the payload's payloadVersion (${JSON.stringify(raw.payloadVersion)}) is not 1 — this engine replays version-1 payloads only.`,
+    );
+  }
+  if (!replayIsFiniteNumber(raw.startYear)) {
+    return defect(
+      "the payload's startYear is not a finite number — a version-1 payload carries the year the run priced from, whatever finite year the direct engine was handed, and replay never re-derives it.",
+    );
+  }
+  if (raw.baselineName !== null && typeof raw.baselineName !== "string") {
+    return defect(
+      "the payload's baselineName is neither a string nor null — a version-1 payload carries the baseline scenario's name, or null.",
+    );
+  }
+  // An empty scenarios list is a refused run's payload: it
+  // passes shape validation and the repricing re-derives
+  // the run's own refusal. Scenario names are strings
+  // matched to their effective inputs by position — empty
+  // and duplicate names are accepted and price exactly as
+  // the run priced them (the baseline is the first scenario
+  // of its name), because the action boundary already
+  // admits duplicates and refusing them here would strand a
+  // genuine payload. A baseline naming no scenario is
+  // likewise a refused run's payload, reproduced by the
+  // repricing, not a shape defect.
+  if (!Array.isArray(raw.scenarios)) {
+    return defect(
+      "the payload's scenarios is missing or is not an array — a version-1 payload carries the run's scenarios array.",
+    );
+  }
+  for (let s = 0; s < raw.scenarios.length; s++) {
+    const scenario: unknown = raw.scenarios[s];
+    const at = `payload.scenarios[${s}]`;
+    if (!replayIsPlainObject(scenario)) {
+      return defect(`${at} is not an object — each scenario is a plain { name, overrides } object.`);
+    }
+    const keys = exactKeys(scenario, ["name", "overrides"], at);
+    if (keys) return defect(`${keys}.`);
+    if (typeof scenario.name !== "string") {
+      return defect(`${at}.name is not a string — each scenario carries its name as a string.`);
+    }
+    const overrides = savedDefect(scenario.overrides, `${at}.overrides`, "overrides");
+    if (overrides) return defect(`${overrides}.`);
+  }
+  const base = savedDefect(raw.base, "payload.base", "base");
+  if (base) return defect(`${base}.`);
+  if (!Array.isArray(raw.effectiveInputs)) {
+    return defect(
+      "the payload's effectiveInputs is missing or is not an array — a version-1 payload carries each scenario's merged saved shape.",
+    );
+  }
+  if (raw.effectiveInputs.length !== raw.scenarios.length) {
+    return defect(
+      `the payload's effectiveInputs carries ${raw.effectiveInputs.length} entries for ${raw.scenarios.length} scenarios — a version-1 payload carries one effective input per scenario, in order.`,
+    );
+  }
+  for (let s = 0; s < raw.effectiveInputs.length; s++) {
+    const entry: unknown = raw.effectiveInputs[s];
+    const at = `payload.effectiveInputs[${s}]`;
+    if (!replayIsPlainObject(entry)) {
+      return defect(`${at} is not an object — each effective input is a plain { name, saved } object.`);
+    }
+    const keys = exactKeys(entry, ["name", "saved"], at);
+    if (keys) return defect(`${keys}.`);
+    const scenarioName = (raw.scenarios[s] as Record<string, unknown>).name;
+    if (entry.name !== scenarioName) {
+      return defect(`${at}.name does not match payload.scenarios[${s}].name — effective inputs ride in scenario order under the scenario's name.`);
+    }
+    const saved = savedDefect(entry.saved, `${at}.saved`, "saved");
+    if (saved) return defect(`${saved}.`);
+  }
+  if (raw.taxReturnActuals !== null) {
+    if (!replayIsPlainObject(raw.taxReturnActuals)) {
+      return defect(
+        "the payload's taxReturnActuals is neither null nor an object — a version-1 payload carries the stored tax-return actuals as a plain object, or null.",
+      );
+    }
+    const keys = exactKeys(
+      raw.taxReturnActuals,
+      REPLAY_ACTUALS_KEYS,
+      "payload.taxReturnActuals",
+    );
+    if (keys) return defect(`${keys}.`);
+    for (const k of [
+      "taxReturnInterestCents",
+      "taxReturnQualifiedDividendsCents",
+      "taxReturnOrdinaryDividendsCents",
+    ]) {
+      const v = raw.taxReturnActuals[k];
+      if (v !== null && !replayIsFiniteNumber(v)) {
+        return defect(`payload.taxReturnActuals.${k} is neither a finite number nor null.`);
+      }
+    }
+    const year = raw.taxReturnActuals.taxReturnYear;
+    if (
+      year !== null &&
+      !(replayIsFiniteNumber(year) && Number.isInteger(year))
+    ) {
+      return defect("payload.taxReturnActuals.taxReturnYear is neither an integer year nor null.");
+    }
+  }
+  const provenance: unknown = raw.provenance;
+  if (!replayIsPlainObject(provenance)) {
+    return defect(
+      "the payload's provenance is missing or is not an object — a version-1 payload carries provenance { apiContractVersion, engineVersion, lawYear, lawYearsAvailable }.",
+    );
+  }
+  const provenanceKeys = exactKeys(
+    provenance,
+    ["apiContractVersion", "engineVersion", "lawYear", "lawYearsAvailable"],
+    "payload.provenance",
+  );
+  if (provenanceKeys) return defect(`${provenanceKeys}.`);
+  if (
+    !(
+      provenance.apiContractVersion === null ||
+      (replayIsFiniteNumber(provenance.apiContractVersion) &&
+        Number.isInteger(provenance.apiContractVersion))
+    ) ||
+    !(
+      provenance.engineVersion === null ||
+      (typeof provenance.engineVersion === "string" &&
+        provenance.engineVersion.length > 0)
+    ) ||
+    (provenance.apiContractVersion === null) !==
+      (provenance.engineVersion === null) ||
+    !(
+      replayIsFiniteNumber(provenance.lawYear) &&
+      Number.isInteger(provenance.lawYear)
+    ) ||
+    !Array.isArray(provenance.lawYearsAvailable) ||
+    !provenance.lawYearsAvailable.every(
+      (y) => replayIsFiniteNumber(y) && Number.isInteger(y),
+    )
+  ) {
+    return defect(
+      "the payload's provenance is malformed — apiContractVersion is an integer or null, engineVersion a non-empty string or null, the two stamps both null or both set (a mixed-null pair is not a provenance a run records), and lawYear / lawYearsAvailable integer years; replay validates those stamps before pricing.",
+    );
+  }
+
+  // Internal consistency: each effective saved shape must be
+  // the merged shape the payload's own base and overrides
+  // rebuild. A doctored effective shape that merely has the
+  // right field types would otherwise ride a replay whose
+  // returned payload silently differs from the one replayed.
+  const canonical = (v: unknown): string =>
+    JSON.stringify(v, (_k, val: unknown) =>
+      replayIsPlainObject(val)
+        ? Object.fromEntries(
+            Object.entries(val).sort(([a], [b]) => (a < b ? -1 : 1)),
+          )
+        : val,
+    );
+  try {
+    for (let s = 0; s < clone.scenarios.length; s++) {
+      const scenario = clone.scenarios[s]!;
+      // The merged shape exists whether or not the scenario
+      // can price (no primary birth year): consistency is
+      // checked against it either way, and an unpriceable
+      // payload then replays to the run's own refusal.
+      const merged = mergeCompareScenarioSaved(
+        clone.base,
+        scenario.overrides,
+        clone.taxReturnActuals,
+      );
+      if (
+        canonical(canonicalizeReplaySavedShape(merged, "saved")) !==
+        canonical(clone.effectiveInputs[s]!.saved)
+      ) {
+        return defect(
+          `payload.effectiveInputs[${s}].saved is not the merged saved shape the payload's base and payload.scenarios[${s}].overrides rebuild — the payload is internally inconsistent.`,
+        );
+      }
+    }
+  } catch {
+    return defect(
+      "the payload's base and overrides could not be rebuilt into the effective inputs they record.",
+    );
+  }
+
+  const currentLawYears = TAX_LAW_YEARS.map((l) => l.year);
+  const lawYearsMatch =
+    clone.provenance.lawYearsAvailable.length ===
+      currentLawYears.length &&
+    clone.provenance.lawYearsAvailable.every(
+      (y, i) => y === currentLawYears[i],
+    );
+  if (clone.provenance.lawYear !== CURRENT_LAW.year || !lawYearsMatch) {
+    return defect(
+      `the payload's law stamps (lawYear ${clone.provenance.lawYear}, lawYearsAvailable [${clone.provenance.lawYearsAvailable.join(", ")}]) do not match the current law tables (lawYear ${CURRENT_LAW.year}, lawYearsAvailable [${currentLawYears.join(", ")}]) — repricing would price under different law than the payload records.`,
+    );
+  }
+  // Snapshot the expected stamps into locals exactly once:
+  // the snapshot is both what validation compares and what
+  // the repriced payload records, so a getter presenting
+  // one stamp to validation and another to the record
+  // cannot launder a stamp.
+  let expectedStamps: RothCompareReplayExpectedProvenance | null = null;
+  if (expectedProvenance != null) {
+    let expectedApi: unknown;
+    let expectedEngine: unknown;
+    try {
+      expectedApi = expectedProvenance.apiContractVersion;
+      expectedEngine = expectedProvenance.engineVersion;
+    } catch {
+      return defect("the expected contract/engine stamps could not be read.");
+    }
+    if (
+      expectedApi !== clone.provenance.apiContractVersion ||
+      expectedEngine !== clone.provenance.engineVersion
+    ) {
+      return defect(
+        `the payload's contract/engine stamps (apiContractVersion ${clone.provenance.apiContractVersion}, engineVersion ${clone.provenance.engineVersion}) do not match the expected stamps (apiContractVersion ${String(expectedApi)}, engineVersion ${String(expectedEngine)}).`,
+      );
+    }
+    expectedStamps = {
+      apiContractVersion: expectedApi as number,
+      engineVersion: expectedEngine as string,
+    };
+  }
+  let result: RothCompareResult;
+  try {
+    result = runRothCompare(
+      clone.base,
+      clone.scenarios,
+      clone.startYear,
+      clone.baselineName,
+      clone.taxReturnActuals,
+      // The matching expected-stamp snapshot rides into the
+      // new payload (identical payload out); no expected
+      // stamps means nulls — never the payload's stamps
+      // unasserted, and never the caller's object re-read.
+      expectedStamps,
+    );
+  } catch {
+    return defect("repricing the payload failed inside the engine.");
+  }
+  // Extreme-but-finite inputs can price to non-finite
+  // figures; the run's own non-finite guard refuses those
+  // before they return, and this check stands behind it —
+  // non-finite figures are never returned as an ok result.
+  if (
+    result.ok &&
+    result.scenarios.some(
+      (s) =>
+        !Number.isFinite(s.netCostCents) ||
+        !Number.isFinite(s.totalTaxCents) ||
+        !Number.isFinite(s.endingAfterTaxWealthCents),
+    )
+  ) {
+    return refuse(
+      "Replay refused: repricing the payload produced non-finite figures, so no figures are returned.",
+      clone,
+    );
+  }
+  return result;
+}
+
 export type RothCompareResult = {
   ok: boolean;
   reason: string;
@@ -10901,6 +12749,11 @@ export type RothCompareResult = {
     integrity: CandidateIntegrity;
   } | null;
   winnersDiffer: boolean;
+  // The run's replay payload (gap (a) — see
+  // RothCompareReplayPayload). Present on every return,
+  // ok:false included: a failed run's inputs are exactly
+  // what reproducing the failure needs.
+  replayPayload: RothCompareReplayPayload;
 };
 
 const toCents = (dollars: number): number => Math.round(dollars * 100);
@@ -10909,8 +12762,8 @@ const toCents = (dollars: number): number => Math.round(dollars * 100);
 // deltas against the baseline. Pure — the action is a thin
 // wrapper (balance resolution + response shaping) around this.
 export function runRothCompare(
-  base: RothCompareBaseSaved,
-  scenarios: { name: string; overrides: RothCompareOverrides }[],
+  baseArg: RothCompareBaseSaved,
+  scenariosArg: { name: string; overrides: RothCompareOverrides }[],
   startYear: number,
   baselineName?: string | null,
   // The plan record's stored tax-return actuals, when the
@@ -10919,8 +12772,172 @@ export function runRothCompare(
   // resolved pool (contract v140, re-audit SHOULD S-2 — see
   // buildCompareScenario). Omitted / null = the pre-v140
   // inheritance of the base's threaded transients.
-  taxReturnActuals?: RothTaxReturnStored | null,
+  taxReturnActualsArg?: RothTaxReturnStored | null,
+  // The caller's contract/engine stamps for the replay
+  // payload's provenance (gap (a)): the actions layer holds
+  // both constants; pure callers omit them and the payload
+  // records nulls beside the law stamps this module derives
+  // itself. Never a pricing input.
+  replayProvenance?: {
+    apiContractVersion: number;
+    engineVersion: string;
+  } | null,
 ): RothCompareResult {
+  // Snapshot-at-entry (review pass 6, SHOULD-2): clone the
+  // base, scenarios, and actuals once — every getter and
+  // proxy read happens here, exactly once per property —
+  // and price and record from the snapshot only, so the
+  // figures and the replay payload always describe the
+  // same inputs (see snapshotCompareRunInputs). The
+  // provenance stamps snapshot into locals the same way.
+  // Inputs that cannot even be read (a throwing getter or
+  // proxy) refuse ok:false with a payload replay refuses
+  // identically — never a throw out of the compare.
+  const provenanceSnapshot = snapshotCompareProvenance(
+    replayProvenance ?? null,
+  );
+  let snapshot: ReturnType<typeof snapshotCompareRunInputs>;
+  try {
+    snapshot = snapshotCompareRunInputs(
+      baseArg,
+      scenariosArg,
+      taxReturnActualsArg ?? null,
+    );
+  } catch {
+    return {
+      ok: false,
+      reason:
+        "The compare refused the inputs as passed: they could not be read (reading them threw). Nothing was priced — correct the value and run again.",
+      baselineName: null,
+      scenarios: [],
+      winnerByNetCost: null,
+      winnerByEndingWealth: null,
+      winnerQualified: false,
+      excludedInvalidWinner: null,
+      winnersDiffer: false,
+      replayPayload: buildCompareReplayPayload({
+        base: "<inputs could not be read>" as never,
+        scenarios: [],
+        baselineName: baselineName ?? null,
+        startYear,
+        taxReturnActuals: null,
+        provenance: provenanceSnapshot.stamps,
+        effective: [],
+      }),
+    };
+  }
+  const base = snapshot.base;
+  const scenarios = snapshot.scenarios;
+  const taxReturnActuals = snapshot.taxReturnActuals;
+  // The payload records one merged effective saved shape
+  // per scenario on every return — a refused run included —
+  // so the failure replays to the same refusal (review pass
+  // 5, SHOULD-1). Scenario names are recorded as passed,
+  // empty and duplicate names included: they price as
+  // passed (the baseline is the first scenario of its
+  // name), and replay matches effective inputs by position
+  // rather than refusing a genuine payload.
+  const replayPayloadFor = (
+    effective: readonly { name: string; saved: RothCompareBaseSaved }[],
+    baselineNameArg: string | null,
+  ): RothCompareReplayPayload =>
+    buildCompareReplayPayload({
+      base,
+      scenarios,
+      baselineName: baselineNameArg,
+      startYear,
+      taxReturnActuals: taxReturnActuals ?? null,
+      provenance: provenanceSnapshot.stamps,
+      effective,
+    });
+  const effectiveOf = (
+    built: readonly RothCompareScenarioBuilt[],
+  ): { name: string; saved: RothCompareBaseSaved }[] =>
+    built.map((b) => ({ name: b.name, saved: b.saved }));
+  // The effective shapes a refused run records when the
+  // merged shape cannot be built the priced way (entry
+  // validation refused the inputs, or pricing failed
+  // inside the engine): the merge where it can be computed
+  // from the snapshot — with the actuals only where they
+  // are themselves well-formed, so a garbage actuals value
+  // cannot poison the effective shape ahead of its own
+  // defect — and an empty saved shape (canonicalized to
+  // the required nulls) where it cannot. Replay refuses
+  // the payload at the recorded defect either way, with
+  // the identical payload carried.
+  const defensiveEffective = (): {
+    name: string;
+    saved: RothCompareBaseSaved;
+  }[] => {
+    if (!Array.isArray(scenarios)) return [];
+    const actualsUsable =
+      compareEntryActualsDefect(taxReturnActuals ?? null) === null
+        ? taxReturnActuals
+        : null;
+    return scenarios.map((s) => {
+      let saved = {} as RothCompareBaseSaved;
+      try {
+        if (
+          replayIsPlainObject(base) &&
+          replayIsPlainObject(s) &&
+          replayIsPlainObject(s.overrides)
+        ) {
+          saved = mergeCompareScenarioSaved(
+            base,
+            s.overrides,
+            actualsUsable,
+          );
+        }
+      } catch {
+        saved = {} as RothCompareBaseSaved;
+      }
+      return {
+        name: replayIsPlainObject(s) ? (s.name as string) : "<scenario>",
+        saved,
+      };
+    });
+  };
+  const refuseRun = (reason: string): RothCompareResult => ({
+    ok: false,
+    reason,
+    baselineName: null,
+    scenarios: [],
+    winnerByNetCost: null,
+    winnerByEndingWealth: null,
+    winnerQualified: false,
+    excludedInvalidWinner: null,
+    winnersDiffer: false,
+    replayPayload: replayPayloadFor(
+      defensiveEffective(),
+      baselineName ?? null,
+    ),
+  });
+  // Entry validation (review pass 7, SHOULD-1): validate
+  // the snapshot against the replay catalogue before
+  // anything prices, so a garbage-typed, non-finite,
+  // alien-enum, null-entry, or non-array shape refuses
+  // here — nothing priced, never a throw, never a silent
+  // misprice — with a payload replay refuses identically
+  // (see compareEntryDefect).
+  const entryDefect = compareEntryDefect({
+    base,
+    scenarios,
+    baselineName: baselineName ?? null,
+    startYear,
+    taxReturnActuals: taxReturnActuals ?? null,
+    provenanceDefect: provenanceSnapshot.defect,
+  });
+  if (entryDefect !== null) {
+    return refuseRun(
+      `The compare refused the inputs as passed: ${entryDefect}. Nothing was priced — correct the value and run again.`,
+    );
+  }
+  // Pricing proper, wrapped: a shape that passes entry
+  // validation but fails inside the engine (an extreme
+  // finite value the march cannot price) refuses ok:false
+  // with its payload instead of throwing — replay reprices
+  // into the same refusal with the identical payload.
+  const priceCompare = (): RothCompareResult => {
   if (scenarios.length === 0) {
     return {
       ok: false,
@@ -10932,6 +12949,7 @@ export function runRothCompare(
       winnerQualified: false,
       excludedInvalidWinner: null,
       winnersDiffer: false,
+      replayPayload: replayPayloadFor([], baselineName ?? null),
     };
   }
   const built: RothCompareScenarioBuilt[] = [];
@@ -10949,6 +12967,21 @@ export function runRothCompare(
         winnerQualified: false,
         excludedInvalidWinner: null,
         winnersDiffer: false,
+        // Every scenario's merged shape, built or not: the
+        // merged shape exists even where no birth year lets
+        // it price, and the payload records it so replay
+        // re-derives this same refusal.
+        replayPayload: replayPayloadFor(
+          scenarios.map((sc) => ({
+            name: sc.name,
+            saved: mergeCompareScenarioSaved(
+              base,
+              sc.overrides,
+              taxReturnActuals,
+            ),
+          })),
+          baselineName ?? null,
+        ),
       };
     }
     built.push(b);
@@ -10966,6 +12999,7 @@ export function runRothCompare(
       winnerQualified: false,
       excludedInvalidWinner: null,
       winnersDiffer: false,
+      replayPayload: replayPayloadFor(effectiveOf(built), baselineName ?? null),
     };
   }
   const priced = built.map((b) => {
@@ -11025,6 +13059,10 @@ export function runRothCompare(
         settlementPasses: y.settlementPasses,
         settlementStopReason: y.settlementStopReason,
         settlementInnerStopReason: y.settlementInnerStopReason,
+        harvestTaxResidualCents: y.harvestTaxResidualCents,
+        harvestTaxConverged: y.harvestTaxConverged,
+        harvestTaxIterations: y.harvestTaxIterations,
+        harvestTaxStopReason: y.harvestTaxStopReason,
         ceilingBreached: y.ceilingBreached,
         // RMD + survivor readouts (Engine Review 5, display
         // only): the march row's own detail, in cents.
@@ -11077,6 +13115,37 @@ export function runRothCompare(
       endingAfterTaxWealthCents: toCents(result.endingAfterTaxWealth),
     };
   });
+  // Non-finite guard (review pass 6, SHOULD-1): a shape the
+  // engine cannot price to finite figures — extreme finite
+  // inputs are the case left after entry validation
+  // (review pass 7) refuses the garbage-typed ones —
+  // refuses here, with its payload, instead of returning
+  // ok:true over NaN figures no replay could reproduce.
+  // Replay refuses the same payload consistently: the
+  // well-formed shape reprices into this same refusal with
+  // the identical payload.
+  if (
+    priced.some(
+      (p) =>
+        !Number.isFinite(p.netCostCents) ||
+        !Number.isFinite(p.totalTaxCents) ||
+        !Number.isFinite(p.endingAfterTaxWealthCents),
+    )
+  ) {
+    return {
+      ok: false,
+      reason:
+        "The compare priced to non-finite figures, so no figures are returned — a value the engine cannot price to finite figures leaves the lifetime figures undefined; correct the value and run again.",
+      baselineName: null,
+      scenarios: [],
+      winnerByNetCost: null,
+      winnerByEndingWealth: null,
+      winnerQualified: false,
+      excludedInvalidWinner: null,
+      winnersDiffer: false,
+      replayPayload: replayPayloadFor(effectiveOf(built), baseline.name),
+    };
+  }
   const basePriced = priced.find((p) => p.built === baseline) ?? priced[0]!;
   // (Engine Review C9, Build 3 — W4-GAP-1): crown the two
   // objective winners over the VALID scenarios only — an
@@ -11100,6 +13169,7 @@ export function runRothCompare(
     winnerQualified: crowned.winnerQualified,
     excludedInvalidWinner: crowned.excludedInvalidWinner,
     winnersDiffer: crowned.winnersDiffer,
+    replayPayload: replayPayloadFor(effectiveOf(built), baseline.name),
     scenarios: priced.map((p) => ({
       name: p.built.name,
       strategyDescription: p.built.strategyDescription,
@@ -11136,6 +13206,14 @@ export function runRothCompare(
         p.educationRefundableCents - basePriced.educationRefundableCents,
     })),
   };
+  };
+  try {
+    return priceCompare();
+  } catch {
+    return refuseRun(
+      "The compare could not price the inputs as passed — pricing failed inside the engine, so no figures are returned.",
+    );
+  }
 }
 
 /* =================================================================
@@ -11467,6 +13545,13 @@ export type DynamicYearRow = {
   drawGains: number;
   hsaEnd: number;
   settlementConverged: boolean;
+  /** Harvest tax-delta diagnostic (S-2), read off the priced
+      march year: signed residual cents, converged flag,
+      iterations, stop reason. */
+  harvestTaxResidualCents: number;
+  harvestTaxConverged: boolean;
+  harvestTaxIterations: number;
+  harvestTaxStopReason: RothYear["harvestTaxStopReason"];
   spendShortfall: number;
   unpaidTax: number;
   earlyWithdrawalEligibilityUnknown: boolean;
@@ -12082,6 +14167,10 @@ function dynamicRowFromYear(
     drawGains: d.drawGains,
     hsaEnd: y.hsaEnd,
     settlementConverged: y.settlementConverged,
+    harvestTaxResidualCents: y.harvestTaxResidualCents,
+    harvestTaxConverged: y.harvestTaxConverged,
+    harvestTaxIterations: y.harvestTaxIterations,
+    harvestTaxStopReason: y.harvestTaxStopReason,
     spendShortfall: f.spendShortfall,
     unpaidTax: f.unpaidTax,
     earlyWithdrawalEligibilityUnknown: y.earlyWithdrawalEligibilityUnknown,
