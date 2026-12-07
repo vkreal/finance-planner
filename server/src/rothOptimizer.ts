@@ -652,21 +652,38 @@ function describeOptimizerSearchScope(
   };
 }
 
+// The fields crowning and the joint ordering actually read off
+// a scored candidate: spec, cost, integrity, claim ages, and the
+// result's ending after-tax wealth. Both the full candidate
+// (ScoredCandidate, march attached) and its compact summary
+// (ScoredCandidateSummary, scalars only) carry exactly these, so
+// the selectors below are generic over the representation — the
+// joint search crowns over summaries when it streams (Engine
+// Review core, S-10) and over full candidates when it does not,
+// through the identical code either way.
+export type CrownableCandidate = {
+  spec: OptimizerCandidateSpec;
+  result: { endingAfterTaxWealth: number };
+  cost: NetCostBreakdown;
+  integrity: CandidateIntegrity;
+  claimAges: ClaimAgeInfo;
+};
+
 // Pick the two objective winners out of a cost-first-sorted
 // VALID list. The net-cost winner is the list head; the wealth
 // winner is the max ending after-tax wealth, with exact wealth
 // ties broken by the same cost-first order (lowest net cost,
 // then the list order) so the pick is deterministic.
-export function pickNetCostWinner(
-  validSorted: ScoredCandidate[],
-): ScoredCandidate | null {
+export function pickNetCostWinner<T extends CrownableCandidate>(
+  validSorted: T[],
+): T | null {
   return validSorted[0] ?? null;
 }
 
-export function pickEndingWealthWinner(
-  validSorted: ScoredCandidate[],
-): ScoredCandidate | null {
-  let best: ScoredCandidate | null = null;
+export function pickEndingWealthWinner<T extends CrownableCandidate>(
+  validSorted: T[],
+): T | null {
+  let best: T | null = null;
   for (const s of validSorted) {
     if (
       best == null ||
@@ -684,16 +701,16 @@ export function pickEndingWealthWinner(
 // candidate with its integrity — so the exclusion is disclosed,
 // never silent. When the valid set is empty the raw winner is
 // crowned anyway and qualified is false.
-export function crownOptimizerWinners(
-  sortedAll: ScoredCandidate[],
+export function crownOptimizerWinners<T extends CrownableCandidate>(
+  sortedAll: T[],
 ): {
-  winnerByNetCost: ScoredCandidate;
-  winnerByEndingWealth: ScoredCandidate;
-  selectedWinner: ScoredCandidate;
+  winnerByNetCost: T;
+  winnerByEndingWealth: T;
+  selectedWinner: T;
   validCandidatesTested: number;
   invalidCandidatesTested: number;
   excludedInvalidWinner: {
-    candidate: ScoredCandidate;
+    candidate: T;
     integrity: CandidateIntegrity;
   } | null;
   winnerQualified: boolean;
@@ -1209,10 +1226,10 @@ export function compareScoredCandidates(
 }
 
 export function compareJointCandidates(
-  a: ScoredCandidate,
-  b: ScoredCandidate,
+  a: CrownableCandidate,
+  b: CrownableCandidate,
 ): number {
-  const dnRank = (s: ScoredCandidate): number =>
+  const dnRank = (s: CrownableCandidate): number =>
     s.spec.key === DO_NOTHING_SPEC.key ? 0 : 1;
   return (
     a.cost.netCost - b.cost.netCost ||
@@ -1225,6 +1242,52 @@ export function compareJointCandidates(
 }
 
 /* ---------------- The scan ---------------- */
+
+// Price one candidate's march against plan inputs, exactly as
+// the scan prices it: Do Nothing marches under the "none"
+// strategy on the inputs as entered; every other candidate
+// marches under its own strategy with its window stop and draw
+// order applied. Factored out of scoreAllCandidates so the
+// joint search's summary mode can re-price a crowned candidate's
+// march after crowning (Engine Review core, S-10) through the
+// identical construction the scan used — the march is a pure
+// function of these inputs and this strategy, so the re-priced
+// march is bit-identical to the scored one.
+export function priceCandidateMarch(
+  inputs: RothPlanInputs,
+  spec: OptimizerCandidateSpec,
+): RothPlanResult {
+  if (spec.key === DO_NOTHING_SPEC.key) {
+    return simulateRothPlan(
+      // (Engine Review C3, NICE-4): deep-clone — the march must
+      // never receive the plan's own inputs object, whose nested
+      // arrays (taxableTiers, educationStudents,
+      // acaHouseholdSchedule) a shallow copy would still share.
+      structuredClone(inputs),
+      {
+        id: "none",
+        name: "Do Nothing",
+        ceilings: null,
+      },
+      undefined,
+      { leanDetail: true },
+    );
+  }
+  // (Engine Review C3, NICE-4): deep-clone — on a window /
+  // order match the candidate inputs must NOT be the plan's
+  // own inputs object, and a shallow spread would still share
+  // the nested arrays (taxableTiers, educationStudents,
+  // acaHouseholdSchedule). Safe today (the march never
+  // mutates its inputs), fragile without the clone.
+  const candidateInputs =
+    spec.windowStopAge === inputs.windowStopAge &&
+    drawOrderKey(spec.drawOrder) === drawOrderKey(inputs.drawOrder)
+      ? structuredClone(inputs)
+      : { ...structuredClone(inputs), windowStopAge: spec.windowStopAge, drawOrder: spec.drawOrder };
+  return simulateRothPlan(candidateInputs, candidateStrategy(spec), undefined, {
+    leanDetail: true,
+  });
+}
 
 // Score every candidate (plus Do Nothing) against the objective.
 // Sorted best-first by the winner ordering above: lowest net
@@ -1246,46 +1309,21 @@ export function scoreAllCandidates(
     opts?.searchOrders === false ? [inputs.drawOrder] : ALL_DRAW_ORDERS;
   const planOrderKey = drawOrderKey(inputs.drawOrder);
   const scored: ScoredCandidate[] = [];
-  const dnResult = simulateRothPlan(
-    // (Engine Review C3, NICE-4): deep-clone — the march must
-    // never receive the plan's own inputs object, whose nested
-    // arrays (taxableTiers, educationStudents,
-    // acaHouseholdSchedule) a shallow copy would still share.
-    structuredClone(inputs),
-    {
-      id: "none",
-      name: "Do Nothing",
-      ceilings: null,
-    },
-    undefined,
-    { leanDetail: true },
-  );
+  const dnSpec: OptimizerCandidateSpec = {
+    ...DO_NOTHING_SPEC,
+    windowStopAge: inputs.windowStopAge,
+    drawOrder: inputs.drawOrder,
+  };
+  const dnResult = priceCandidateMarch(inputs, dnSpec);
   scored.push({
-    spec: {
-      ...DO_NOTHING_SPEC,
-      windowStopAge: inputs.windowStopAge,
-      drawOrder: inputs.drawOrder,
-    },
+    spec: dnSpec,
     result: dnResult,
     cost: planNetCost(dnResult, inputs),
     integrity: assessCandidateIntegrity(dnResult),
     claimAges,
   });
   for (const spec of buildOptimizerCandidates(inputs, orders)) {
-    // (Engine Review C3, NICE-4): deep-clone — on a window /
-    // order match the candidate inputs must NOT be the plan's
-    // own inputs object, and a shallow spread would still share
-    // the nested arrays (taxableTiers, educationStudents,
-    // acaHouseholdSchedule). Safe today (the march never
-    // mutates its inputs), fragile without the clone.
-    const candidateInputs =
-      spec.windowStopAge === inputs.windowStopAge &&
-      drawOrderKey(spec.drawOrder) === planOrderKey
-        ? structuredClone(inputs)
-        : { ...structuredClone(inputs), windowStopAge: spec.windowStopAge, drawOrder: spec.drawOrder };
-    const result = simulateRothPlan(candidateInputs, candidateStrategy(spec), undefined, {
-      leanDetail: true,
-    });
+    const result = priceCandidateMarch(inputs, spec);
     scored.push({
       spec,
       result,
@@ -1311,8 +1349,8 @@ export function scoreAllCandidates(
 export const WINNER_NEAR_TIE_BAND_CENTS = 500000; // $5,000
 
 export function winnerRunnerUpGapCents(result: {
-  winner: ScoredCandidate;
-  runnersUp: ScoredCandidate[];
+  winner: CrownableCandidate;
+  runnersUp: CrownableCandidate[];
 }): number | null {
   const runnerUp = result.runnersUp[0];
   if (runnerUp == null) return null;
@@ -1320,8 +1358,8 @@ export function winnerRunnerUpGapCents(result: {
 }
 
 export function winnerNearTie(result: {
-  winner: ScoredCandidate;
-  runnersUp: ScoredCandidate[];
+  winner: CrownableCandidate;
+  runnersUp: CrownableCandidate[];
 }): boolean {
   const gap = winnerRunnerUpGapCents(result);
   return gap != null && gap <= WINNER_NEAR_TIE_BAND_CENTS;
@@ -1435,7 +1473,18 @@ export type OptimizerResult = {
    winner's scalars and the claim-67 row's best cost, and the adapter's
    yearly readers run on fixed-age results (never cached here). The one
    deep reader is fixture-only (taxFixtures opt-ceiling-violations-
-   all-scored) and prices the full result via computeJointOptimizer. */
+   all-scored) and prices the full result via computeJointOptimizer.
+
+   (Engine Review core, S-10): compaction after crowning still
+   materialized every march in flight — the in-flight peak, not
+   the stored summary, was the memory defect. Production summary
+   paths now price through computeJointOptimizerSummary, which
+   compacts each candidate at scoring time and re-prices only
+   the named set's marches after crowning, producing this same
+   summary without the full result ever existing.
+   compactJointOptimizerResult remains the single-combination
+   path's compactor and the parity reference the streaming
+   search is pinned against. */
 
 // A priced march reduced to its scalars: every RothPlanResult field
 // except years[], plus the year count the years array carried.
@@ -1841,7 +1890,7 @@ export type JointOptimizerResult = OptimizerResult & {
 
 export function claimAgeFloorMetFor(
   floor: number | null,
-  winner: ScoredCandidate,
+  winner: CrownableCandidate,
 ): boolean | null {
   if (floor == null) return null;
   if (winner.spec.key === DO_NOTHING_SPEC.key) return true;
@@ -2058,12 +2107,32 @@ export function claimAgeRowSurvivorAnnual(
   });
 }
 
-// Exported for the engine worker (Engine Review C7 architecture,
-// §1.1/R7): the worker is stateless, so it calls the unmemoized
-// search directly instead of the memoized runJointOptimizer — a
-// worker-side module cache would duplicate the main-thread cache
-// in full-result form and defeat the compact cache (§2).
-export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerResult {
+// The joint search, in two detail modes over one implementation
+// (Engine Review core, S-10). "full" retains every scored
+// candidate's full march — the fixture / full-detail contract
+// (computeJointOptimizer). "summary" never materializes the full
+// result: each combination's scored candidates are compacted to
+// their scalars as they are scored, crowning runs over the
+// summaries (it reads only summary-kept fields — see
+// CrownableCandidate), and the small named set's marches are
+// re-priced after crowning through priceCandidateMarch, the
+// identical construction the scan priced them with, so the
+// returned summary is value-identical to compacting the full
+// result while the in-flight peak drops from every candidate's
+// march (~3.25 GB at full-sample size) to the summaries plus one
+// combination's transient scored list. Every production path
+// (runJointOptimizer, the worker's summary jobs) prices through
+// "summary"; only explicit full-detail callers pay for "full".
+//
+// Exported wrappers for the engine worker (Engine Review C7
+// architecture, §1.1/R7): the worker is stateless, so it calls
+// the unmemoized search directly instead of the memoized
+// runJointOptimizer — a worker-side module cache would duplicate
+// the main-thread cache and defeat the compact cache (§2).
+function computeJointOptimizerInternal(
+  inputs: RothPlanInputs,
+  detail: "full" | "summary",
+): JointOptimizerSummary {
   const combos = claimAgeCombos(inputs);
   const first = combos[0];
   const floor = inputs.claimAgeFloor ?? null;
@@ -2111,7 +2180,16 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
     info.winnerPrimaryAge = res.winner.claimAges.primaryAge;
     info.winnerIsDoNothing = res.winner.spec.key === DO_NOTHING_SPEC.key;
     info.claimAgeTableEmpty = true;
-    return { ...res, jointSearch: info, claimAgeTable: [], claimAgeFloorMet: met };
+    const full: JointOptimizerResult = {
+      ...res,
+      jointSearch: info,
+      claimAgeTable: [],
+      claimAgeFloorMet: met,
+    };
+    // One combination's scored list is small either way; the
+    // summary mode compacts it exactly as the cache path always
+    // has, so the two modes agree by construction here.
+    return detail === "summary" ? compactJointOptimizerResult(full) : full;
   }
   // Stage 1 — screen every combination.
   const specs = screenSpecs(inputs);
@@ -2164,11 +2242,33 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
   const finalists: ClaimCombo[] = byScreen.map((s) => s.combo);
   info.finalistCombos = finalists.length;
 
-  const scoredAll: ScoredCandidate[] = [];
+  // Stage 2 scoring (S-10): in summary mode each combination's
+  // candidates are compacted to their scalars the moment they
+  // are scored, so no more than one combination's full marches
+  // exist at a time; the combination each summary was priced
+  // under is remembered so a crowned candidate's march can be
+  // re-priced after crowning. Full mode retains every march,
+  // exactly as before. The candidate sequence is identical in
+  // both modes (screening order, then each combination's scored
+  // order), so the stable sort below orders both identically.
+  const scoredAll: (ScoredCandidate | ScoredCandidateSummary)[] = [];
+  const comboOf = new Map<
+    ScoredCandidate | ScoredCandidateSummary,
+    ClaimCombo
+  >();
   for (const combo of finalists) {
-    scoredAll.push(
-      ...scoreAllCandidates(combo.inputs, combo.claimAges, { searchOrders: false }),
-    );
+    const scored = scoreAllCandidates(combo.inputs, combo.claimAges, {
+      searchOrders: false,
+    });
+    if (detail === "full") {
+      scoredAll.push(...scored);
+    } else {
+      for (const s of scored) {
+        const summary = summarizeScoredCandidate(s);
+        comboOf.set(summary, combo);
+        scoredAll.push(summary);
+      }
+    }
   }
   // The winner ordering (N-3): lowest net cost, ending wealth
   // breaking exact cost ties, then the existing tie-breaks —
@@ -2229,7 +2329,7 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
   // claimAgeFloorMet is false and the result note states the
   // conflict (see jointSearchNote).
   const runnerPool = eligible.length > 0 ? eligible : scoredAll;
-  const runnersUp: ScoredCandidate[] = [];
+  const runnersUp: (ScoredCandidate | ScoredCandidateSummary)[] = [];
   for (const s of runnerPool) {
     if (runnersUp.length >= 3) break;
     // E6 NICEs fix: optional chain — no assessment attached
@@ -2244,29 +2344,83 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
     }
     runnersUp.push(s);
   }
-  // The per-claiming-age table: for each primary age the search
-  // varied, the best fully-priced candidate at that age.
-  // scoredAll is sorted best-first, so the first candidate seen
-  // at an age is that age's best.
-  const claimAgeTable: ClaimAgeRow[] = [];
+  // The per-claiming-age table's bests: for each primary age
+  // the search varied, the best fully-priced candidate at that
+  // age. scoredAll is sorted best-first, so the first candidate
+  // seen at an age is that age's best. Rows are assembled after
+  // materialization below, so each row's best carries its full
+  // march in both detail modes.
+  const bestByAge = new Map<
+    number,
+    ScoredCandidate | ScoredCandidateSummary
+  >();
   if (info.searchedPrimary) {
-    const bestByAge = new Map<number, ScoredCandidate>();
     for (const s of scoredAll) {
       const age = s.claimAges.primaryAge;
       if (age == null || bestByAge.has(age)) continue;
       bestByAge.set(age, s);
     }
-    for (const age of [...bestByAge.keys()].sort((a, b) => a - b)) {
-      const best = bestByAge.get(age)!;
-      claimAgeTable.push({
-        primaryAge: age,
-        primaryAnnual: best.claimAges.primaryAnnual,
-        survivorAnnual: claimAgeRowSurvivorAnnual(inputs, best.claimAges),
-        belowFloor: floor != null && age < floor,
-        isWinner: best === winner,
-        best,
-      });
+  }
+  // Materialize the named set (S-10): the candidates any
+  // consumer reads in full — winner, Do Nothing, both objective
+  // winners, runners-up, per-age bests, and the excluded invalid
+  // winner when present. Full mode already holds their marches;
+  // summary mode re-prices each named march from its
+  // combination's inputs through priceCandidateMarch, the
+  // identical construction the scan used, so the march is
+  // bit-identical to the scored one and the summary equals
+  // compacting the full result. Materialized candidates replace
+  // their summaries in `scored` too, preserving the identity
+  // sharing compaction has always produced (the winner IS an
+  // element of scored).
+  const materialized = new Map<
+    ScoredCandidate | ScoredCandidateSummary,
+    ScoredCandidate
+  >();
+  const materialize = (
+    c: ScoredCandidate | ScoredCandidateSummary,
+  ): ScoredCandidate => {
+    let full = materialized.get(c);
+    if (full == null) {
+      full =
+        detail === "full"
+          ? // Full mode scored full candidates only.
+            (c as ScoredCandidate)
+          : {
+              spec: c.spec,
+              result: priceCandidateMarch(comboOf.get(c)!.inputs, c.spec),
+              cost: c.cost,
+              integrity: c.integrity,
+              claimAges: c.claimAges,
+            };
+      materialized.set(c, full);
     }
+    return full;
+  };
+  const fullWinner = materialize(winner);
+  const fullDoNothing = materialize(doNothing);
+  const fullSelectedWinner = materialize(crowned.selectedWinner);
+  const fullWinnerByNetCost = materialize(winnerByNetCost);
+  const fullWinnerByEndingWealth = materialize(winnerByEndingWealth);
+  const fullRunnersUp = runnersUp.map(materialize);
+  const fullExcludedInvalidWinner =
+    crowned.excludedInvalidWinner == null
+      ? null
+      : {
+          candidate: materialize(crowned.excludedInvalidWinner.candidate),
+          integrity: crowned.excludedInvalidWinner.integrity,
+        };
+  const claimAgeTable: ClaimAgeRow[] = [];
+  for (const age of [...bestByAge.keys()].sort((a, b) => a - b)) {
+    const best = bestByAge.get(age)!;
+    claimAgeTable.push({
+      primaryAge: age,
+      primaryAnnual: best.claimAges.primaryAnnual,
+      survivorAnnual: claimAgeRowSurvivorAnnual(inputs, best.claimAges),
+      belowFloor: floor != null && age < floor,
+      isWinner: best === winner,
+      best: materialize(best),
+    });
   }
   const met = claimAgeFloorMetFor(floor, winner);
   info.claimAgeFloorMet = met;
@@ -2277,35 +2431,61 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
     candidatesTested: scoredAll.length,
     validCandidatesTested: crowned.validCandidatesTested,
     invalidCandidatesTested: crowned.invalidCandidatesTested,
-    doNothing,
-    winner,
-    selectedWinner: crowned.selectedWinner,
-    winnerByNetCost,
-    winnerByEndingWealth,
+    doNothing: fullDoNothing,
+    winner: fullWinner,
+    selectedWinner: fullSelectedWinner,
+    winnerByNetCost: fullWinnerByNetCost,
+    winnerByEndingWealth: fullWinnerByEndingWealth,
     winnersDiffer: crowned.winnersDiffer,
     winnerQualified: crowned.winnerQualified,
     // (Engine Review, Build 5, S-7/S-8): the winner's unknown-IRMAA
     // years, the winner–runner-up gap, and the near-tie flag —
     // computed from this run's own winner and runners-up (the
-    // joint runner pool, same as `runnersUp` above). The compact
-    // summary spreads the whole result, so these scalars survive
-    // the cache round-trip unchanged.
-    irmaaLookbackMissingYears: [...winner.result.irmaaLookbackMissingYears],
+    // joint runner pool, same as `runnersUp` above), identically
+    // in both detail modes, so they survive the cache round-trip
+    // unchanged.
+    irmaaLookbackMissingYears: [...fullWinner.result.irmaaLookbackMissingYears],
     winnerRunnerUpGapCents: winnerRunnerUpGapCents({ winner, runnersUp }),
     winnerNearTie: winnerNearTie({ winner, runnersUp }),
-    excludedInvalidWinner: crowned.excludedInvalidWinner,
+    excludedInvalidWinner: fullExcludedInvalidWinner,
     objective: OPTIMIZER_OBJECTIVE,
     searchScope: describeOptimizerSearchScope(inputs, {
       searchOrders: false,
       claimingAgesSearched: true,
       combosTested: combos.length,
     }),
-    runnersUp,
-    scored: scoredAll,
+    runnersUp: fullRunnersUp,
+    scored: scoredAll.map((c) => materialized.get(c) ?? c),
     jointSearch: info,
     claimAgeTable,
     claimAgeFloorMet: met,
   };
+}
+
+// The full-detail joint search: every scored candidate's full
+// march retained. The fixture / full-detail contract — the one
+// deep reader of tail-candidate years[] prices through here, as
+// does the worker's detail:"full" mode. Production summary
+// paths price through computeJointOptimizerSummary instead and
+// never materialize this result (S-10).
+export function computeJointOptimizer(
+  inputs: RothPlanInputs,
+): JointOptimizerResult {
+  // Full mode's scored tail is all full candidates, so the
+  // summary-shaped internal result IS the full result.
+  return computeJointOptimizerInternal(
+    inputs,
+    "full",
+  ) as JointOptimizerResult;
+}
+
+// The summary joint search: value-identical to
+// compactJointOptimizerResult(computeJointOptimizer(inputs)),
+// priced without ever holding every candidate's march (S-10).
+export function computeJointOptimizerSummary(
+  inputs: RothPlanInputs,
+): JointOptimizerSummary {
+  return computeJointOptimizerInternal(inputs, "summary");
 }
 
 /* Memoized joint search. The joint optimizer is a pure,
@@ -2318,12 +2498,14 @@ export function computeJointOptimizer(inputs: RothPlanInputs): JointOptimizerRes
    duplicate work. The stored copy is never handed out, so a
    caller mutating its result cannot poison the cache.
    (Engine Review C7 architecture, §2 — Phase 2 cache.) The cache
-   stores compact summaries only (compactJointOptimizerResult),
-   never full results, and is bounded by BYTES, not by count:
-   JOINT_CACHE_BUDGET_BYTES with oldest-first LRU eviction
-   (ByteBudgetCache), replacing the old 50-entry clear-all. The
-   key function is unchanged, including the non-finite tokens —
-   the NaN/Infinity regression tests pin it. */
+   stores compact summaries only, never full results, and is
+   bounded by BYTES, not by count: JOINT_CACHE_BUDGET_BYTES with
+   oldest-first LRU eviction (ByteBudgetCache), replacing the
+   old 50-entry clear-all. On a miss the summary is priced by
+   the streaming summary search (S-10), so the full result never
+   materializes on this path at all. The key function is
+   unchanged, including the non-finite tokens — the
+   NaN/Infinity regression tests pin it. */
 export const JOINT_CACHE_BUDGET_BYTES = 256 * 1024 * 1024;
 const jointOptimizerCache = new ByteBudgetCache<JointOptimizerSummary>(
   JOINT_CACHE_BUDGET_BYTES,
@@ -2388,7 +2570,7 @@ export function runJointOptimizer(
   const key = jointInputsKey(inputs);
   const hit = jointOptimizerCache.get(key);
   if (hit) return structuredClone(hit);
-  const summary = compactJointOptimizerResult(computeJointOptimizer(inputs));
+  const summary = computeJointOptimizerSummary(inputs);
   jointOptimizerCache.set(
     key,
     structuredClone(summary),

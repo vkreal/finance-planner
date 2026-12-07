@@ -18,6 +18,7 @@ import {
 import {
   compactJointOptimizerResult,
   computeJointOptimizer,
+  computeJointOptimizerSummary,
   JOINT_CACHE_BUDGET_BYTES,
   jointCacheStats,
   optimizerImprovements,
@@ -32,6 +33,7 @@ import {
   type RefInputs,
 } from "./retirementIndependentCheck";
 import { jointSmall } from "./performanceShapes";
+import { samplePlanInputs } from "./sampleHousehold";
 
 // --- The estimator (§2.3) --------------------------------------------
 
@@ -274,6 +276,69 @@ describe("summary parity (cached summary == full result, action-read figures)", 
     );
     expect(summary.winner.result.endingHsa).toBe(full.winner.result.endingHsa);
     expect(summary.winner.cost.tax).toBe(full.winner.cost.tax);
+  }, 300_000);
+});
+
+// --- Streaming summary search parity (Engine Review core, S-10) --------
+//
+// computeJointOptimizerSummary compacts each candidate at scoring
+// time and re-prices only the named set's marches after crowning;
+// it must return a summary value-identical to compacting the full
+// result. The shapes below are the fictional sample household aged
+// so both claiming-age grids are short (primary attainable
+// 68–70, spouse 67–70: 12 combinations, both searched) on a short
+// horizon — a genuine multi-combination search, unlike jointSmall's
+// single locked combination, at unit-test cost.
+
+describe("computeJointOptimizerSummary (S-10 streaming parity)", () => {
+  const jointMulti = (overrides: Record<string, unknown> = {}) =>
+    samplePlanInputs({
+      birthYearPrimary: 1958,
+      birthYearSpouse: 1959,
+      ssPrimaryStartAge: 70,
+      ssSpouseStartAge: 70,
+      endAgePrimary: 76,
+      ...overrides,
+    } as Parameters<typeof samplePlanInputs>[0]);
+
+  const expectSummaryParity = (plan: ReturnType<typeof jointMulti>) => {
+    const full = computeJointOptimizer(plan);
+    const expected = compactJointOptimizerResult(full);
+    const actual = computeJointOptimizerSummary(plan);
+    // The streaming path really ran: many combinations, a
+    // per-age table, thousands of scored candidates.
+    expect(actual.jointSearch.combosTested).toBe(12);
+    expect(actual.claimAgeTable.length).toBe(3);
+    expect(actual.candidatesTested).toBeGreaterThan(253);
+    // Value-identical to compacting the full result, marches
+    // included (the named set's re-priced years[] deep-equal the
+    // scored ones).
+    expect(actual).toEqual(expected);
+    // The named set keeps full marches and IS part of scored
+    // (identity sharing, as compaction produces); the tail
+    // carries scalars only.
+    const withYears = actual.scored.filter((s) => "years" in s.result);
+    expect(withYears.length).toBeGreaterThan(0);
+    expect(withYears.length).toBeLessThanOrEqual(16);
+    expect(actual.scored).toContain(actual.winner);
+    expect(actual.scored).toContain(actual.doNothing);
+    for (const row of actual.claimAgeTable) {
+      expect(actual.scored).toContain(row.best);
+      expect(row.best.result.years.length).toBeGreaterThan(0);
+    }
+    const tail = actual.scored.find((s) => !("years" in s.result));
+    expect(tail).toBeDefined();
+    if (tail && !("years" in tail.result)) {
+      expect(tail.result.yearCount).toBe(actual.winner.result.years.length);
+    }
+  };
+
+  test("multi-combination summary equals compacted full result", () => {
+    expectSummaryParity(jointMulti());
+  }, 300_000);
+
+  test("claim-age floor: eligible-pool crowning parity", () => {
+    expectSummaryParity(jointMulti({ claimAgeFloor: 69 }));
   }, 300_000);
 });
 
