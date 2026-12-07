@@ -34,9 +34,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Bun 1.4.4, not the root package.json's packageManager pin:
+      # 1.3.10's macro loader cannot coerce the actionFields macro's
+      # result (the full action-schema field map, plain data) into
+      # its AST and fails the client build; 1.4.4 is the version
+      # this build and the census gate are verified against.
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.10
+          bun-version: 1.4.4
 
       # The root package.json pins @hatch/space-sdk to a local file:
       # path that exists only on the artifact build machine. Point it
