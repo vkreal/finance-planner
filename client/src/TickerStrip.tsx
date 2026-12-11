@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -938,21 +939,6 @@ export function TickerStrip() {
       ? (data?.quotes.find((q) => q.symbol === selected) ?? null)
       : null;
 
-  if (hidden) {
-    return (
-      <div className="mt-2 flex justify-end">
-        <button
-          type="button"
-          aria-label="Show stock tickers"
-          onClick={() => setHiddenPersisted(false)}
-          className="px-2 py-1 text-xs font-medium text-[var(--dim)] transition-colors hover:text-[var(--accent)]"
-        >
-          Show tickers
-        </button>
-      </div>
-    );
-  }
-
   const session = data?.session;
   const dotColor =
     session?.name === "regular"
@@ -962,14 +948,60 @@ export function TickerStrip() {
         : "bg-[var(--warn)]";
   const invalidKeys = data?.status === "invalid_keys";
   const showSetupHint = data?.source === "managed" && !hasKeys;
-  // Marquee: one-line direction change — to reverse, swap the
-  // keyframes below to translateX(-50%) → translateX(0).
+  // Marquee: to reverse direction, swap the keyframes below to
+  // run from translateX(-<one set>%) back to translateX(0).
   const shouldScroll =
     scrollEnabled &&
     !prefersReducedMotion &&
     data?.status === "ok" &&
     data.quotes.length > 0;
-  const marqueeDuration = Math.max(24, (data?.quotes.length ?? 6) * 6);
+
+  /* Marquee fill math: the track repeats the ticker set enough
+     times that the copies beyond one full set always cover the
+     visible region, so the loop never shows a dead gap before
+     the fixed controls. Set width and region width are measured
+     from the DOM (price digit counts change widths; viewports
+     resize), the loop distance is exactly one set width, and
+     every copy is the same flex row, so spacing stays uniform
+     across the seam. */
+  const marqueeViewportRef = useRef<HTMLDivElement | null>(null);
+  const marqueeSetRef = useRef<HTMLDivElement | null>(null);
+  const [marqueeLayout, setMarqueeLayout] = useState<{
+    setWidth: number;
+    repeats: number;
+  }>({ setWidth: 0, repeats: 2 });
+
+  useLayoutEffect(() => {
+    if (!shouldScroll) return;
+    const viewport = marqueeViewportRef.current;
+    const set = marqueeSetRef.current;
+    if (!viewport || !set) return;
+    const measure = () => {
+      const setWidth = set.getBoundingClientRect().width;
+      const viewportWidth = viewport.clientWidth;
+      if (setWidth <= 0 || viewportWidth <= 0) return;
+      const repeats = Math.max(2, Math.ceil(viewportWidth / setWidth) + 1);
+      setMarqueeLayout((prev) =>
+        prev.setWidth === setWidth && prev.repeats === repeats
+          ? prev
+          : { setWidth, repeats },
+      );
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(viewport);
+    ro.observe(set);
+    return () => ro.disconnect();
+  }, [shouldScroll, data, changeMode]);
+
+  /* Constant scroll speed (~32 px/s) keeps the slow pass feel
+     whatever the set width; until the first measurement lands,
+     fall back to the old per-ticker estimate. */
+  const marqueeDuration =
+    marqueeLayout.setWidth > 0
+      ? Math.max(20, marqueeLayout.setWidth / 32)
+      : Math.max(24, (data?.quotes.length ?? 6) * 6);
+  const marqueeShiftPct = 100 / marqueeLayout.repeats;
 
   const renderTickerButton = (
     q: StripQuote,
@@ -994,6 +1026,26 @@ export function TickerStrip() {
     </button>
   );
 
+  /* Hidden state: this early return must stay BELOW every hook
+     in the component (the marquee refs/state/effect above). When
+     it sat above them, clicking Hide flipped the hook count
+     between renders, React threw "Rendered fewer hooks than
+     expected", and the whole app unmounted to a blank page. */
+  if (hidden) {
+    return (
+      <div className="mt-2 flex justify-end">
+        <button
+          type="button"
+          aria-label="Show stock tickers"
+          onClick={() => setHiddenPersisted(false)}
+          className="px-2 py-1 text-xs font-medium text-[var(--dim)] transition-colors hover:text-[var(--accent)]"
+        >
+          Show tickers
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="mt-3">
       <div className="flex items-center gap-1 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1">
@@ -1010,9 +1062,16 @@ export function TickerStrip() {
         )}
         {shouldScroll && data?.status === "ok" ? (
           <div
+            ref={marqueeViewportRef}
             className="relative min-w-0 flex-1 overflow-hidden"
             role="group"
             aria-label="Stock tickers"
+            style={{
+              maskImage:
+                "linear-gradient(to right, transparent, black 20px, black calc(100% - 20px), transparent)",
+              WebkitMaskImage:
+                "linear-gradient(to right, transparent, black 20px, black calc(100% - 20px), transparent)",
+            }}
             onMouseEnter={() => setMarqueePaused(true)}
             onMouseLeave={() => setMarqueePaused(false)}
             onPointerDown={() => setMarqueePaused(true)}
@@ -1020,7 +1079,7 @@ export function TickerStrip() {
             onPointerCancel={() => setMarqueePaused(false)}
             onPointerLeave={() => setMarqueePaused(false)}
           >
-            <style>{`@keyframes fp-ticker-marquee { from { transform: translateX(0); } to { transform: translateX(-50%); } } @media (prefers-reduced-motion: reduce) { .fp-ticker-track { animation: none !important; } }`}</style>
+            <style>{`@keyframes fp-ticker-marquee { from { transform: translateX(0); } to { transform: translateX(-${marqueeShiftPct}%); } } @media (prefers-reduced-motion: reduce) { .fp-ticker-track { animation: none !important; } }`}</style>
             <div
               className="fp-ticker-track flex w-max items-center"
               style={{
@@ -1028,12 +1087,21 @@ export function TickerStrip() {
                 animationPlayState: marqueePaused ? "paused" : "running",
               }}
             >
-              <div className="flex items-center">
-                {data.quotes.map((q) => renderTickerButton(q))}
-              </div>
-              <div className="flex items-center" aria-hidden="true">
-                {data.quotes.map((q) => renderTickerButton(q, { duplicate: true }))}
-              </div>
+              {Array.from({ length: marqueeLayout.repeats }, (_, copy) => (
+                <div
+                  key={copy}
+                  ref={copy === 0 ? marqueeSetRef : undefined}
+                  className="flex items-center"
+                  aria-hidden={copy > 0 ? true : undefined}
+                >
+                  {data.quotes.map((q) =>
+                    renderTickerButton(
+                      q,
+                      copy > 0 ? { duplicate: true } : undefined,
+                    ),
+                  )}
+                </div>
+              ))}
             </div>
           </div>
         ) : (

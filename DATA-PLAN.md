@@ -1,3 +1,17 @@
+## Follow-up sync: ticker strip scroll spacing + Hide crash fix (2026-12-10)
+
+Two client-only fixes that landed in the live Space after the sync
+below, captured verbatim from the Space tree (client/src/TickerStrip.tsx
+only): the marquee now measures the ticker set and repeats it enough
+times to always fill the strip width (loop distance exactly one set
+width, edge fades, no dead gap), and the hidden-state early return
+moved below every hook — it previously sat above the marquee hooks, so
+clicking Hide changed the hook count between renders and blanked the
+whole app. No engine, server, schema, record, or save-path change; the
+regression gate prices zero differences with the December reference
+exact. Scrub over the staged diff confirms zero matches with a
+positive control; this entry states no household figure and no name.
+
 ## GitHub sync of live Space code (2026-12-10)
 
 The live Space had accumulated code that never reached this repository:
