@@ -1260,7 +1260,7 @@ eq(
   const i0 = await itemOf();
   const itemBase = {
     month: i0.month, description: i0.description, amountCents: i0.amountCents,
-    note: i0.note ?? null, day: i0.day,
+    note: i0.note ?? null, day: i0.day, recurring: i0.recurring ?? false,
   };
   await rtM.call("updateCashOutItem", { id: itemAdd.id, ...itemBase, amountCents: 10000 });
   const itemStale = await rtM.call<any>("updateCashOutItem", {
