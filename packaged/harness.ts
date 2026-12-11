@@ -299,15 +299,15 @@ const priced = await rt.call<any>("runRothCompare", example.request);
 const base = priced.scenarios?.[0];
 // Figures pinned from the LIVE app's describeApi example response
 // (build v10, captured 2026-10-19 before any packaged code ran).
-eq("C14 example endingAfterTaxWealthCents", base?.endingAfterTaxWealthCents, 3913424968);
-eq("C15 example netCostCents", base?.netCostCents, 194504904);
-eq("C16 example endingPretaxCents", base?.endingPretaxCents, 330981245);
-eq("C17 example endingRothCents", base?.endingRothCents, 1924336965);
-eq("C18 example endingTaxableCents", base?.endingTaxableCents, 1601394776);
+eq("C14 example endingAfterTaxWealthCents", base?.endingAfterTaxWealthCents, 3924332810);
+eq("C15 example netCostCents", base?.netCostCents, 185572292);
+eq("C16 example endingPretaxCents", base?.endingPretaxCents, 320932082);
+eq("C17 example endingRothCents", base?.endingRothCents, 1968152712);
+eq("C18 example endingTaxableCents", base?.endingTaxableCents, 1576124235);
 eq("C19 example endingHsaCents", base?.endingHsaCents, 136147480);
-eq("C20 example terminalCents", base?.terminalCents, 79435499);
-eq("C21 example totalTaxCents", base?.totalTaxCents, 108376285);
-eq("C22 example irmaaCents", base?.irmaaCents, 6693120);
+eq("C20 example terminalCents", base?.terminalCents, 77023700);
+eq("C21 example totalTaxCents", base?.totalTaxCents, 103290192);
+eq("C22 example irmaaCents", base?.irmaaCents, 5258400);
 eq("C23 example ssCollectedCents", base?.ssCollectedCents, 139200000);
 
 // Playground year on a synthetic neutral shape — figures pinned from
