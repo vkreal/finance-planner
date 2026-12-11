@@ -610,7 +610,7 @@ eq(
 }
 
 // H-migration: the migration marker lives inside the image. An
-// image rewound to user_version N-3 (the last three migrations'
+// image rewound to user_version N-4 (the last four migrations'
 // effects removed by hand) is re-migrated on boot even though
 // the localStorage meta claims all migrations applied — the
 // meta is not consulted.
@@ -628,17 +628,19 @@ eq(
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   const SQL = await initSqlJs({ locateFile: () => wasmPath });
   const rewound = new SQL.Database(bytes);
-  // Rewind the last THREE migrations' effects: 0024's day column,
-  // 0025's three composite unique indexes (build v64), and
-  // 0026's snapshot revision column (build v65) — the image
-  // claims MIGRATIONS.length - 3, so boot must re-run all three,
-  // exactly as it re-ran the last two before v65 added 0026.
+  // Rewind the last FOUR migrations' effects: 0024's day column,
+  // 0025's three composite unique indexes (build v64), 0026's
+  // snapshot revision column (build v65), and 0027's recurring
+  // flag column — the image claims MIGRATIONS.length - 4, so
+  // boot must re-run all four, exactly as it re-ran the last
+  // three before 0027 added the recurring flag.
   rewound.exec("ALTER TABLE monthly_cash_out_items DROP COLUMN day");
   rewound.exec("DROP INDEX IF EXISTS nw_balances_snapshot_account_unique");
   rewound.exec("DROP INDEX IF EXISTS monthly_bill_versions_bill_effective_unique");
   rewound.exec("DROP INDEX IF EXISTS yearly_expense_versions_expense_effective_unique");
   rewound.exec("ALTER TABLE nw_snapshots DROP COLUMN revision");
-  rewound.exec(`PRAGMA user_version = ${MIGRATIONS.length - 3}`);
+  rewound.exec("ALTER TABLE monthly_cash_out_items DROP COLUMN recurring");
+  rewound.exec(`PRAGMA user_version = ${MIGRATIONS.length - 4}`);
   const rewoundBytes = rewound.export();
   rewound.close();
   // Write the rewound image as the next generation, by hand,
