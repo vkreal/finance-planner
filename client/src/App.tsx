@@ -80,6 +80,7 @@ import { RothConversion, type RothSectionId } from "./RothConversion";
 import { Playground, SpendPeriodPills } from "./Playground";
 import { YearInSpendingBlock } from "./YearBlocks";
 import { FoldChevron } from "./FoldChevron";
+import { TickerStrip } from "./TickerStrip";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 
@@ -1951,51 +1952,89 @@ type SpendingChartDatum = {
   cashOut: number;
   trueCostCents: number;
   cashOutCents: number;
-  // The True cost bar's stacked parts: lights-on at the bottom,
-  // the rest above. The two always sum to trueCost / trueCostCents.
-  trueCostLightsOn: number;
-  trueCostRest: number;
+  // The month's exact source figures, as published by the server:
+  // the monthly bills in effect, the yearly & periodic set-aside
+  // (the True cost bar's yearly part) and paid out (the Cash out
+  // bar's yearly part), and the residual — the month's cash out
+  // items, its day-to-day money — which is the same figure on
+  // both bases (total − monthly − yearly), so Monthly bills +
+  // Yearly & periodic + Cash out items foot exactly to each bar's
+  // total, the Explorer's own decomposition. The residual is
+  // exact and can be negative in a month whose bills in effect
+  // plus yearly payments exceed the recorded total (the Explorer
+  // shows the same negative Everything else); the drawn segments
+  // below are the drawable form of the same split (see
+  // stackBySource).
+  monthlyBillsCents: number;
+  yearlySetAsideCents: number;
+  yearlyPaidOutCents: number;
+  everythingElseCents: number;
+  // The True cost bar's drawn stack, bottom → top: Monthly
+  // bills, Yearly & periodic, Cash out items. The three always
+  // sum to trueCost / trueCostCents. The month's lights-on
+  // (keep-the-lights-on) figure is NOT drawn on the bars — it
+  // rides the datum in cents only, for the month detail table's
+  // Lights on row (and the text fallback).
+  trueCostMonthly: number;
+  trueCostYearly: number;
+  trueCostItems: number;
   trueCostLightsOnCents: number;
-  trueCostRestCents: number;
-  // The Cash out bar's stacked parts (see splitCashOut): lights-on
-  // at the bottom, regular cash out in the middle, the month's
-  // one-offs on top. The three always sum to cashOut / cashOutCents;
-  // oneOff is 0 in months with no one-offs recorded.
-  cashOutLightsOn: number;
-  cashOutRegular: number;
+  trueCostMonthlyCents: number;
+  trueCostYearlyCents: number;
+  trueCostItemsCents: number;
+  // The Cash out bar's drawn stack: the same three parts, plus
+  // the month's one-offs on top, carved out of the Cash out
+  // items segment (one-offs are explanation only — already
+  // inside the residual). The four always sum to cashOut /
+  // cashOutCents; oneOff is 0 in months with no one-offs
+  // recorded.
+  cashOutMonthly: number;
+  cashOutYearly: number;
+  cashOutItems: number;
   cashOutOneOff: number;
   cashOutLightsOnCents: number;
-  cashOutRegularCents: number;
+  cashOutMonthlyCents: number;
+  cashOutYearlyCents: number;
+  cashOutItemsCents: number;
   cashOutOneOffCents: number;
   oneOffTotalCents: number;
   keepLightsOnCents: number;
 };
 
-/* Split a month's Cash out into its stacked-bar parts: regular
-   cash out below and the month's one-offs on top. One-offs are
-   explanation only — their total is already inside the month's
-   Cash out — so the two parts always sum back to the Cash out
-   total, and the bar's total label stays the total. The split is
-   real only for a positive one-off total that fits inside the
-   month's Cash out; anything else (no one-offs recorded, a
-   negative/refund one-off total, or no cash out at all) leaves
-   the whole bar regular, so months without one-offs render
-   exactly as before. */
-function splitCashOut(
-  cashOutCents: number,
-  oneOffTotalCents: number,
-): { regularCents: number; oneOffCents: number } {
-  const oneOffCents =
-    cashOutCents > 0 && oneOffTotalCents > 0
-      ? Math.min(oneOffTotalCents, cashOutCents)
-      : 0;
-  return { regularCents: cashOutCents - oneOffCents, oneOffCents };
+/* Decompose one bar's total into its drawn source segments:
+   Monthly bills, Yearly & periodic, and the residual Cash out
+   items, footing exactly to the total. The yearly segment always
+   keeps its exact figure — it is the segment the stack exists to
+   show — and the monthly segment keeps its exact figure whenever
+   the two fit inside the total, which is every ordinary month.
+   In a month whose bills in effect plus yearly figure exceed the
+   recorded total (the residual is negative — the month's recorded
+   cash out did not cover the bills in effect), the monthly
+   segment is drawn only up to what the total leaves after the
+   yearly part and the items segment is 0: the bar still foots to
+   its total label, and the exact figures ride the detail panel
+   and the text fallback below the chart. A negative yearly figure
+   (a refund-heavy settlement month) draws as no yearly segment,
+   its amount staying inside the residual. */
+function stackBySource(
+  totalCents: number,
+  monthlyCents: number,
+  yearlyCents: number,
+): { monthlyCents: number; yearlyCents: number; itemsCents: number } {
+  const cap = Math.max(totalCents, 0);
+  const yearly = Math.min(Math.max(yearlyCents, 0), cap);
+  const monthly = Math.min(Math.max(monthlyCents, 0), cap - yearly);
+  return {
+    monthlyCents: monthly,
+    yearlyCents: yearly,
+    itemsCents: totalCents - yearly - monthly,
+  };
 }
 
-/* Shape for the lower (regular) segment of a split Cash out bar:
-   square top corners when a one-off segment sits on top of it, so
-   the stack's sides stay straight at the join; the bar's usual
-   rounded top when the regular part is the whole bar. */
+/* Shape for the Cash out items segment of a Cash out bar: square
+   top corners when a one-off segment sits on top of it, so the
+   stack's sides stay straight at the join; the bar's usual
+   rounded top when the items part is the top of the stack. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function cashOutBaseShape(shapeProps: any) {
   const datum = shapeProps?.payload as { cashOutOneOff?: number } | undefined;
@@ -2005,33 +2044,43 @@ function cashOutBaseShape(shapeProps: any) {
   );
 }
 
-/* Shape for the bottom (lights-on) segment of a split True cost bar:
-   square top corners when the rest sits on top of it; the bar's usual
-   rounded top when the lights-on part is the whole bar. The segment's
-   fill is diagonal stripes in the bar's own hue family (the
-   lightsOnStripesTeal pattern: the bar's deep teal with darker-teal
-   stripe lines), so the boundary with the rest above it reads from
-   the stripes alone. */
+/* Shapes for the source segments of both charts' stacks: square
+   top corners when another segment sits on top, so the stack's
+   sides stay straight at the join; the bar's usual rounded top
+   when the segment is the top of its stack. Each reads the
+   segments above its own from the datum (the two charts' data
+   share the segment field names). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function trueCostLightsOnShape(shapeProps: any) {
-  const datum = shapeProps?.payload as { trueCostRest?: number } | undefined;
-  const hasRestOnTop = (datum?.trueCostRest ?? 0) > 0;
+function trueCostMonthlyShape(shapeProps: any) {
+  const datum = shapeProps?.payload as { trueCostYearly?: number; trueCostItems?: number } | undefined;
+  const hasAbove = (datum?.trueCostYearly ?? 0) > 0 || (datum?.trueCostItems ?? 0) > 0;
   return (
-    <Rectangle {...shapeProps} radius={hasRestOnTop ? [0, 0, 0, 0] : [3, 3, 0, 0]} />
+    <Rectangle {...shapeProps} radius={hasAbove ? [0, 0, 0, 0] : [3, 3, 0, 0]} />
   );
 }
 
-/* Shape for the bottom (lights-on) segment of a split Cash out bar:
-   square top corners when anything sits on top of it; the bar's usual
-   rounded top when the lights-on part is the whole bar. The segment's
-   fill is diagonal stripes in the bar's own hue family (the
-   lightsOnStripesOrange pattern: the bar's deep orange with
-   darker-orange stripe lines), so the boundary with what sits above
-   it reads from the stripes alone. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function cashOutLightsOnShape(shapeProps: any) {
-  const datum = shapeProps?.payload as { cashOutRegular?: number; cashOutOneOff?: number } | undefined;
-  const hasAbove = (datum?.cashOutRegular ?? 0) > 0 || (datum?.cashOutOneOff ?? 0) > 0;
+function trueCostYearlyShape(shapeProps: any) {
+  const datum = shapeProps?.payload as { trueCostItems?: number } | undefined;
+  const hasAbove = (datum?.trueCostItems ?? 0) > 0;
+  return (
+    <Rectangle {...shapeProps} radius={hasAbove ? [0, 0, 0, 0] : [3, 3, 0, 0]} />
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function cashOutMonthlyShape(shapeProps: any) {
+  const datum = shapeProps?.payload as { cashOutYearly?: number; cashOutItems?: number; cashOutOneOff?: number } | undefined;
+  const hasAbove = (datum?.cashOutYearly ?? 0) > 0 || (datum?.cashOutItems ?? 0) > 0 || (datum?.cashOutOneOff ?? 0) > 0;
+  return (
+    <Rectangle {...shapeProps} radius={hasAbove ? [0, 0, 0, 0] : [3, 3, 0, 0]} />
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function cashOutYearlyShape(shapeProps: any) {
+  const datum = shapeProps?.payload as { cashOutItems?: number; cashOutOneOff?: number } | undefined;
+  const hasAbove = (datum?.cashOutItems ?? 0) > 0 || (datum?.cashOutOneOff ?? 0) > 0;
   return (
     <Rectangle {...shapeProps} radius={hasAbove ? [0, 0, 0, 0] : [3, 3, 0, 0]} />
   );
@@ -2064,12 +2113,29 @@ function cashOutLightsOnShape(shapeProps: any) {
    two series sit on staggered label shelves coloured to match
    their bars so neighbouring labels never collide, and the legend
    names the series. No recorded months renders a plain empty
-   state. In a month with one-offs recorded, the Cash out bar is
+   state. In a month with one-offs recorded, the Cash out bar was
    split into two stacked parts — regular cash out below, the
-   one-offs on top in their own red/rose hue — so a
+   one-offs on top in their own muted red — so a
    spike caused by a one-off explains itself at a glance; the
-   label above the bar stays the month's total Cash out, and
-   months without one-offs keep the single solid bar. */
+   label above the bar stays the month's total Cash out.
+   Since build v502 each bar is stacked by source, in the
+   original teal and orange from before the stacking (restored
+   2026-11-25 after the primary and bright palettes were both
+   rejected): Monthly bills at the bottom in the bar's own
+   gradient (teal in True cost, orange in Cash out), Yearly &
+   periodic in the middle in one steel blue shared by both bars
+   (the set-aside in True cost, the amount paid out in Cash
+   out), and the month's cash out items — its day-to-day money,
+   the residual — on top in a pale tint of the bar's hue, so a
+   spike caused by a yearly expense landing shows its blue part
+   at a glance. The one-offs
+   now carve out of the cash out items segment (they are part of
+   that residual). The bars are clean three-colour source stacks
+   — the month's lights-on figure is not drawn on them; it
+   lives in the month detail table only. The decomposition
+   is the Explorer's own, from the server-published per-month
+   source figures, so the bars, the detail panel, and the
+   Explorer can never disagree about a month's sources. */
 function SpendingTrueCostChart({
   months,
   aheadMonths,
@@ -2134,74 +2200,134 @@ function SpendingTrueCostChart({
   bare?: boolean;
 }) {
   const thisMonth = currentMonth();
+  /* One datum builder for both row kinds (trailing/history rows
+     and entered-ahead rows carry the same figures; the history
+     rows name the paid out yearlyLumpsCents, the ahead rows
+     yearlyPaidOutCents — normalised at the call sites below).
+     The drawn stacks derive from the exact source figures by the
+     one route every surface shares: stackBySource for the source
+     split and the one-off carve-out of the Cash out items
+     segment. The lights-on figure is not drawn — it rides the
+     datum in cents for the detail table's Lights on row. */
+  const buildDatum = (
+    row: {
+      month: string;
+      smoothedCents: number;
+      cashOutCents: number;
+      monthlyBillsCents: number;
+      yearlyAccrualCents: number;
+      yearlyPaidOutCents: number;
+      oneOffTotalCents: number;
+      keepLightsOnCents: number;
+    },
+    name: string,
+    estimate: boolean,
+  ): SpendingChartDatum => {
+    const trueCostCents = row.smoothedCents;
+    const cashOutCents = row.cashOutCents;
+    const keepLightsOnCents = row.keepLightsOnCents ?? 0;
+    const everythingElseCents =
+      cashOutCents - row.monthlyBillsCents - row.yearlyPaidOutCents;
+    const tcStack = stackBySource(
+      trueCostCents,
+      row.monthlyBillsCents,
+      row.yearlyAccrualCents,
+    );
+    const coStack = stackBySource(
+      cashOutCents,
+      row.monthlyBillsCents,
+      row.yearlyPaidOutCents,
+    );
+    // One-offs carve out of the Cash out items segment: at most
+    // the segment itself, so the stack foots even in a month
+    // whose one-offs exceed its non-bill cash out (the exact
+    // one-off total still rides the datum for the panel's line).
+    const cashOutOneOffCents = Math.min(
+      Math.max(row.oneOffTotalCents, 0),
+      Math.max(coStack.itemsCents, 0),
+    );
+    // The lights-on figures for the detail table: the month's
+    // keep-the-lights-on cost on each basis, clamped to that
+    // bar's total as the old striped segment was — carried as
+    // data only, never drawn on the bars.
+    const trueCostLightsOnCents = Math.max(
+      0,
+      Math.min(keepLightsOnCents, trueCostCents),
+    );
+    const cashOutLightsOnCents = Math.max(
+      0,
+      Math.min(keepLightsOnCents, cashOutCents),
+    );
+    const cashOutItemsCents = coStack.itemsCents - cashOutOneOffCents;
+    return {
+      name,
+      monthStr: row.month,
+      estimate,
+      trueCost: trueCostCents / 100,
+      cashOut: cashOutCents / 100,
+      trueCostCents,
+      cashOutCents,
+      monthlyBillsCents: row.monthlyBillsCents,
+      yearlySetAsideCents: row.yearlyAccrualCents,
+      yearlyPaidOutCents: row.yearlyPaidOutCents,
+      everythingElseCents,
+      trueCostMonthly: tcStack.monthlyCents / 100,
+      trueCostYearly: tcStack.yearlyCents / 100,
+      trueCostItems: tcStack.itemsCents / 100,
+      trueCostLightsOnCents,
+      trueCostMonthlyCents: tcStack.monthlyCents,
+      trueCostYearlyCents: tcStack.yearlyCents,
+      trueCostItemsCents: tcStack.itemsCents,
+      cashOutMonthly: coStack.monthlyCents / 100,
+      cashOutYearly: coStack.yearlyCents / 100,
+      cashOutItems: cashOutItemsCents / 100,
+      cashOutOneOff: cashOutOneOffCents / 100,
+      cashOutLightsOnCents,
+      cashOutMonthlyCents: coStack.monthlyCents,
+      cashOutYearlyCents: coStack.yearlyCents,
+      cashOutItemsCents,
+      cashOutOneOffCents,
+      oneOffTotalCents: row.oneOffTotalCents,
+      keepLightsOnCents,
+    };
+  };
   const chartData: SpendingChartDatum[] = [
-    ...months.map((m) => {
-      const split = splitCashOut(m.cashOutCents, m.oneOffTotalCents);
-      const keepLightsOnCents = m.keepLightsOnCents ?? 0;
-      const trueCostCents = m.smoothedCents;
-      const trueCostLightsOnCents = Math.max(0, Math.min(keepLightsOnCents, trueCostCents));
-      const trueCostRestCents = trueCostCents - trueCostLightsOnCents;
-      const oneOffCents = split.oneOffCents;
-      const cashOutLightsOnCents = Math.max(0, Math.min(keepLightsOnCents, m.cashOutCents - oneOffCents));
-      const cashOutRegularCents = m.cashOutCents - cashOutLightsOnCents - oneOffCents;
-      return {
-        name: m.estimate
+    ...months.map((m) =>
+      buildDatum(
+        {
+          month: m.month,
+          smoothedCents: m.smoothedCents,
+          cashOutCents: m.cashOutCents,
+          monthlyBillsCents: m.monthlyBillsCents,
+          yearlyAccrualCents: m.yearlyAccrualCents,
+          yearlyPaidOutCents: m.yearlyLumpsCents,
+          oneOffTotalCents: m.oneOffTotalCents,
+          keepLightsOnCents: m.keepLightsOnCents ?? 0,
+        },
+        m.estimate
           ? `${shortMonthLabel(m.month)} (est.)`
           : shortMonthLabel(m.month),
-        monthStr: m.month,
-        estimate: m.estimate,
-        trueCost: m.smoothedCents / 100,
-        cashOut: m.cashOutCents / 100,
-        trueCostCents: m.smoothedCents,
-        cashOutCents: m.cashOutCents,
-        trueCostLightsOn: trueCostLightsOnCents / 100,
-        trueCostRest: trueCostRestCents / 100,
-        trueCostLightsOnCents,
-        trueCostRestCents,
-        cashOutLightsOn: cashOutLightsOnCents / 100,
-        cashOutRegular: cashOutRegularCents / 100,
-        cashOutOneOff: split.oneOffCents / 100,
-        cashOutLightsOnCents,
-        cashOutRegularCents,
-        cashOutOneOffCents: split.oneOffCents,
-        oneOffTotalCents: m.oneOffTotalCents,
-        keepLightsOnCents,
-      };
-    }),
-    ...aheadMonths.map((m) => {
-      const estimate = m.month > thisMonth;
-      const split = splitCashOut(m.cashOutCents, m.oneOffTotalCents);
-      const keepLightsOnCents = m.keepLightsOnCents ?? 0;
-      const trueCostCents = m.smoothedCents;
-      const trueCostLightsOnCents = Math.max(0, Math.min(keepLightsOnCents, trueCostCents));
-      const trueCostRestCents = trueCostCents - trueCostLightsOnCents;
-      const oneOffCents = split.oneOffCents;
-      const cashOutLightsOnCents = Math.max(0, Math.min(keepLightsOnCents, m.cashOutCents - oneOffCents));
-      const cashOutRegularCents = m.cashOutCents - cashOutLightsOnCents - oneOffCents;
-      return {
-        name: estimate
+        m.estimate,
+      ),
+    ),
+    ...aheadMonths.map((m) =>
+      buildDatum(
+        {
+          month: m.month,
+          smoothedCents: m.smoothedCents,
+          cashOutCents: m.cashOutCents,
+          monthlyBillsCents: m.monthlyBillsCents,
+          yearlyAccrualCents: m.yearlyAccrualCents,
+          yearlyPaidOutCents: m.yearlyPaidOutCents,
+          oneOffTotalCents: m.oneOffTotalCents,
+          keepLightsOnCents: m.keepLightsOnCents ?? 0,
+        },
+        m.month > thisMonth
           ? `${shortMonthLabel(m.month)} (est.)`
           : shortMonthLabel(m.month),
-        monthStr: m.month,
-        estimate,
-        trueCost: m.smoothedCents / 100,
-        cashOut: m.cashOutCents / 100,
-        trueCostCents: m.smoothedCents,
-        cashOutCents: m.cashOutCents,
-        trueCostLightsOn: trueCostLightsOnCents / 100,
-        trueCostRest: trueCostRestCents / 100,
-        trueCostLightsOnCents,
-        trueCostRestCents,
-        cashOutLightsOn: cashOutLightsOnCents / 100,
-        cashOutRegular: cashOutRegularCents / 100,
-        cashOutOneOff: split.oneOffCents / 100,
-        cashOutLightsOnCents,
-        cashOutRegularCents,
-        cashOutOneOffCents: split.oneOffCents,
-        oneOffTotalCents: m.oneOffTotalCents,
-        keepLightsOnCents,
-      };
-    }),
+        m.month > thisMonth,
+      ),
+    ),
   ];
   const hasEstimate = chartData.some((d) => d.estimate);
   /* Phone-width anchor: the per-month width floor below makes
@@ -2226,7 +2352,6 @@ function SpendingTrueCostChart({
      drives the extra legend entry and the detail-panel lines, so
      both appear only when a split is on screen. */
   const hasOneOffSplit = chartData.some((d) => d.cashOutOneOffCents > 0);
-  const hasLightsOnSplit = chartData.some((d) => d.trueCostLightsOnCents > 0 || d.cashOutLightsOnCents > 0);
   /* Vs-target summary over the recorded months only: the
      `months` above — the same trailing months the chart plots
      and the header average uses. Entered-ahead (est.) pairs in
@@ -2398,17 +2523,25 @@ function SpendingTrueCostChart({
               line, over the same months as the Average month line above.
             </p>
           )}
+          <p>
+            Each bar is stacked by source: Monthly bills at the bottom
+            in the bar&rsquo;s own colour — teal in True cost, orange in
+            Cash out — Yearly &amp; periodic expenses in the middle in
+            blue — set aside month by month in True cost, paid out in
+            Cash out — and the rest, the month&rsquo;s cash out items,
+            on top in a paler tint of the bar&rsquo;s colour. So
+            when a yearly expense lands, the blue part of that
+            month&rsquo;s Cash out bar shows it. In a month whose bills
+            in effect plus yearly payments add up to more than the
+            recorded total, the Monthly bills part is drawn only up to
+            the total — tap the month for its exact figures.
+          </p>
           {hasOneOffSplit && (
             <p>
-              In a month with one-offs recorded, the Cash out bar is split:
-              regular cash out below, the one-offs on top in the red/rose
-              hue. The label above the bar is still the month&rsquo;s
-              total Cash out.
-            </p>
-          )}
-          {hasLightsOnSplit && (
-            <p>
-              Each bar is split: the lights-on part — the month&rsquo;s keep-the-lights-on cost, the floor the Monthly bills header shows — sits at the bottom, shown as diagonal stripes, the rest above it. The label above the bar is still the month&rsquo;s total.
+              In a month with one-offs recorded, the one-offs sit on top
+              of the Cash out bar in muted red, taken out of the
+              cash out items part. The label above the bar is still the
+              month&rsquo;s total Cash out.
             </p>
           )}
         </ExplainerInfoTip>
@@ -2435,7 +2568,7 @@ function SpendingTrueCostChart({
                   : null;
               return (
                 <li key={d.monthStr}>
-                  {`${d.name}: True cost ${fmt(d.trueCostCents)}${d.trueCostLightsOnCents > 0 ? ` · Lights on ${fmt(d.trueCostLightsOnCents)} of the True cost` : ""} · Cash out ${fmt(d.cashOutCents)}${d.cashOutLightsOnCents > 0 ? ` · Lights on ${fmt(d.cashOutLightsOnCents)} of the Cash out` : ""}${d.cashOutOneOffCents > 0 ? ` · One-offs ${fmt(d.cashOutOneOffCents)} of the Cash out` : ""}${diffCents != null ? ` · Target ${fmt(targetMonthlyCents ?? 0)} · Difference ${fmtSigned(diffCents)} ${vsTargetWord(diffCents)}` : ""}${d.estimate ? " (estimate — entered ahead, may be revised)" : ""}`}
+                  {`${d.name}: True cost ${fmt(d.trueCostCents)}${d.trueCostLightsOnCents > 0 ? ` · Lights on ${fmt(d.trueCostLightsOnCents)} of the True cost` : ""} · Cash out ${fmt(d.cashOutCents)}${d.cashOutLightsOnCents > 0 ? ` · Lights on ${fmt(d.cashOutLightsOnCents)} of the Cash out` : ""}${d.cashOutOneOffCents > 0 ? ` · One-offs ${fmt(d.cashOutOneOffCents)} of the Cash out` : ""}${d.monthlyBillsCents !== 0 || d.yearlySetAsideCents !== 0 || d.yearlyPaidOutCents !== 0 ? ` · By source — Monthly bills ${fmt(d.monthlyBillsCents)} · Yearly & periodic ${fmt(d.yearlySetAsideCents)} set aside in True cost, ${fmt(d.yearlyPaidOutCents)} paid out in Cash out · Cash out items ${fmt(d.everythingElseCents)}` : ""}${diffCents != null ? ` · Target ${fmt(targetMonthlyCents ?? 0)} · Difference ${fmtSigned(diffCents)} ${vsTargetWord(diffCents)}` : ""}${d.estimate ? " (estimate — entered ahead, may be revised)" : ""}`}
                 </li>
               );
             })}
@@ -2443,150 +2576,151 @@ function SpendingTrueCostChart({
               <li>{`Vs target · ${targetRangeLabel} · ${recordedMonths.length} recorded month${recordedMonths.length === 1 ? "" : "s"}: total ${fmtSigned(targetTotalDiffCents)} ${vsTargetWord(targetTotalDiffCents)} · average ${fmtSigned(targetAvgDiffCents)}/mo ${vsTargetWord(targetAvgDiffCents)}`}</li>
             )}
           </ul>
-          {/* Legend: names every element of the chart with its
-              value — the two bar series and both horizontal
-              lines. The lines carry no inline labels (they sat
-              on top of the bars and collided when the average
-              and the target were close), so this legend is the
-              one place the line values are printed on the chart.
-              The line swatches are drawn exactly as the lines
+          {/* Legend: organised by bar — one column per bar
+              (True cost left, Cash out right; the two stack back
+              into rows on narrow screens), each column naming
+              that bar's stacked sources with a solid
+              swatch in the colour the segment takes in that bar:
+              Monthly bills teal in True cost and orange in Cash
+              out, Yearly & periodic the one shared steel blue in
+              both, Cash out items the teal tint in True cost and
+              the orange tint in Cash out. One-offs are carved out
+              of the Cash out bar only, so they ride its row. The
+              lines carry no inline labels (they sat on top of the
+              bars and collided when the average and the target
+              were close), so the legend's last row is the one
+              place the line values are printed on the chart. The
+              line swatches are drawn exactly as the lines
               themselves: target dashed in the text colour,
               average dotted and thin in the same live-derived
               colour as the average line (red above the target,
               green on or below it). */}
           <div
             aria-label="Chart legend"
-            className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm text-[var(--text)]"
+            className="mt-3 flex flex-col gap-y-1.5 text-sm text-[var(--text)]"
           >
-            <span className="inline-flex items-center gap-2">
-              <span
-                aria-hidden="true"
-                className="inline-block h-[10px] w-[14px] rounded-[2px]"
-                style={{ background: "linear-gradient(to bottom, var(--accent), var(--accent-deep))" }}
-              />
-              True cost
-            </span>
-            <span className="inline-flex items-center gap-2">
-              <span
-                aria-hidden="true"
-                className="inline-block h-[10px] w-[14px] rounded-[2px]"
-                style={{ background: "linear-gradient(to bottom, var(--warn), var(--warn-deep))" }}
-              />
-              Cash out
-            </span>
-            {hasLightsOnSplit && (
-              <span className="inline-flex items-center gap-2">
-                <svg
-                  aria-hidden="true"
-                  width="14"
-                  height="10"
-                  viewBox="0 0 14 10"
-                  className="shrink-0"
-                >
-                  <defs>
-                    <clipPath id="lightsOnLegendSwatchClip">
-                      <rect width="14" height="10" rx="2" />
-                    </clipPath>
-                    <pattern
-                      id="lightsOnLegendStripesTeal"
-                      width="4"
-                      height="4"
-                      patternUnits="userSpaceOnUse"
-                      patternTransform="rotate(45)"
-                    >
-                      <rect width="4" height="4" fill="var(--accent-deep)" />
-                      <line x1="0" y1="0" x2="0" y2="4" stroke="var(--lights-on-stripes-teal)" strokeWidth="1.5" />
-                    </pattern>
-                    <pattern
-                      id="lightsOnLegendStripesOrange"
-                      width="4"
-                      height="4"
-                      patternUnits="userSpaceOnUse"
-                      patternTransform="rotate(45)"
-                    >
-                      <rect width="4" height="4" fill="var(--warn-deep)" />
-                      <line x1="0" y1="0" x2="0" y2="4" stroke="var(--lights-on-stripes-orange)" strokeWidth="1.5" />
-                    </pattern>
-                  </defs>
-                  <g clipPath="url(#lightsOnLegendSwatchClip)">
-                    <rect width="7" height="10" fill="url(#lightsOnLegendStripesTeal)" />
-                    <rect x="7" width="7" height="10" fill="url(#lightsOnLegendStripesOrange)" />
-                  </g>
-                </svg>
-                Lights on
-                <ExplainerInfoTip
-                  id="spending.lightsOnLegend"
-                  label="Lights on"
-                  align="center"
-                >
-                  <p>
-                    The bottom part of each bar is the month&rsquo;s keep-the-lights-on cost, shown as diagonal stripes.
-                  </p>
-                </ExplainerInfoTip>
-              </span>
-            )}
-            {hasOneOffSplit && (
+            <div className="grid gap-x-8 gap-y-1.5 sm:grid-cols-2">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              <span className="w-20 shrink-0 font-semibold">True cost</span>
               <span className="inline-flex items-center gap-2">
                 <span
                   aria-hidden="true"
                   className="inline-block h-[10px] w-[14px] rounded-[2px]"
-                  style={{ background: "var(--one-offs)" }}
+                  style={{ background: "var(--source-bills)" }}
                 />
-                One-offs
+                Monthly bills
               </span>
-            )}
-            {targetMonthlyCents != null && (
-              <span className="tnum inline-flex items-center gap-2">
-                <svg
+              <span className="inline-flex items-center gap-2">
+                <span
                   aria-hidden="true"
-                  width="28"
-                  height="6"
-                  viewBox="0 0 28 6"
-                  className="shrink-0"
-                >
-                  <line
-                    x1="0"
-                    y1="3"
-                    x2="28"
-                    y2="3"
-                    stroke="var(--text)"
-                    strokeWidth="1.5"
-                    strokeDasharray="6 4"
-                    strokeOpacity="0.75"
-                  />
-                </svg>
-                <button
-                  type="button"
-                  aria-label={`Go to the Spending target field — target ${fmt(targetMonthlyCents)} per month`}
-                  className="underline decoration-dotted underline-offset-4 hover:text-[var(--accent)]"
-                  onClick={onTargetTap}
-                >
-                  {`Target ${fmt(targetMonthlyCents)}/mo`}
-                </button>
+                  className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                  style={{ background: "var(--source-yearly)" }}
+                />
+                Yearly &amp; periodic
               </span>
-            )}
-            {averageMonthlyCents != null && (
-              <span className="tnum inline-flex items-center gap-2">
-                <svg
+              <span className="inline-flex items-center gap-2">
+                <span
                   aria-hidden="true"
-                  width="28"
-                  height="6"
-                  viewBox="0 0 28 6"
-                  className="shrink-0"
-                >
-                  <line
-                    x1="0"
-                    y1="3"
-                    x2="28"
-                    y2="3"
-                    stroke={averageLineStroke}
-                    strokeWidth="1"
-                    strokeDasharray="2 3"
-                    strokeLinecap="round"
-                  />
-                </svg>
-                {`Average ${fmt(averageMonthlyCents)}/mo`}
+                  className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                  style={{ background: "var(--source-items-teal)" }}
+                />
+                Cash out items
               </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              <span className="w-20 shrink-0 font-semibold">Cash out</span>
+              <span className="inline-flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                  style={{ background: "var(--source-bills-cash)" }}
+                />
+                Monthly bills
+              </span>
+              <span className="inline-flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                  style={{ background: "var(--source-yearly)" }}
+                />
+                Yearly &amp; periodic
+              </span>
+              <span className="inline-flex items-center gap-2">
+                <span
+                  aria-hidden="true"
+                  className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                  style={{ background: "var(--source-items-orange)" }}
+                />
+                Cash out items
+              </span>
+              {hasOneOffSplit && (
+                <span className="inline-flex items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                    style={{ background: "var(--one-offs)" }}
+                  />
+                  One-offs
+                </span>
+              )}
+            </div>
+            </div>
+            {(targetMonthlyCents != null || averageMonthlyCents != null) && (
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                {targetMonthlyCents != null && (
+                  <span className="tnum inline-flex items-center gap-2">
+                    <svg
+                      aria-hidden="true"
+                      width="28"
+                      height="6"
+                      viewBox="0 0 28 6"
+                      className="shrink-0"
+                    >
+                      <line
+                        x1="0"
+                        y1="3"
+                        x2="28"
+                        y2="3"
+                        stroke="var(--text)"
+                        strokeWidth="1.5"
+                        strokeDasharray="6 4"
+                        strokeOpacity="0.75"
+                      />
+                    </svg>
+                    <button
+                      type="button"
+                      aria-label={`Go to the Spending target field — target ${fmt(targetMonthlyCents)} per month`}
+                      className="underline decoration-dotted underline-offset-4 hover:text-[var(--accent)]"
+                      onClick={onTargetTap}
+                    >
+                      {`Target ${fmt(targetMonthlyCents)}/mo`}
+                    </button>
+                  </span>
+                )}
+                {averageMonthlyCents != null && (
+                  <span className="tnum inline-flex items-center gap-2">
+                    <svg
+                      aria-hidden="true"
+                      width="28"
+                      height="6"
+                      viewBox="0 0 28 6"
+                      className="shrink-0"
+                    >
+                      <line
+                        x1="0"
+                        y1="3"
+                        x2="28"
+                        y2="3"
+                        stroke={averageLineStroke}
+                        strokeWidth="1"
+                        strokeDasharray="2 3"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    {`Average ${fmt(averageMonthlyCents)}/mo`}
+                  </span>
+                )}
+              </div>
             )}
           </div>
           <div ref={chartScrollRef} className="mt-3 max-w-full overflow-x-auto">
@@ -2604,23 +2738,15 @@ function SpendingTrueCostChart({
                   barGap={3}
                   onClick={handleChartClick}
                 >
-                  {/* Vertical gradients for the bars, and the
-                      diagonal-stripe patterns for the lights-on
-                      bottom segments: each bar deepens toward its
-                      base — the rest/regular segment runs its
-                      series color at the top to its deep token at
-                      the bottom, and the striped base below it
-                      uses that same deep token, so there is no
-                      step at the segment boundary. The stripe
-                      lines use the dedicated
-                      --lights-on-stripes-* tokens, a bit darker
-                      than --accent-deep / --lights-on-orange, so
-                      the estimate months' outline strokes (which
-                      use those shared variables) keep their color.
-                      Only the two lights-on Bars (and their Cells)
-                      reference the stripe fills; only the
-                      rest/regular Bars (and their Cells) reference
-                      the gradients. */}
+                  {/* Vertical gradients for the bars: each bar
+                      deepens toward its base — the Monthly bills
+                      segment runs its teal / orange at the top to
+                      its deep token at the bottom. Only the
+                      Monthly bills Bars (and their Cells) reference
+                      the gradients; the Yearly & periodic Bars use
+                      the shared --source-yearly steel blue and the
+                      Cash out items Bars their pale tint of the
+                      bar's hue. */}
                   <defs>
                     <linearGradient
                       id="trueCostBarGradient"
@@ -2629,8 +2755,8 @@ function SpendingTrueCostChart({
                       x2="0"
                       y2="1"
                     >
-                      <stop offset="0%" stopColor="var(--accent)" />
-                      <stop offset="100%" stopColor="var(--accent-deep)" />
+                      <stop offset="0%" stopColor="var(--source-bills)" />
+                      <stop offset="100%" stopColor="var(--source-bills-deep)" />
                     </linearGradient>
                     <linearGradient
                       id="cashOutBarGradient"
@@ -2639,29 +2765,9 @@ function SpendingTrueCostChart({
                       x2="0"
                       y2="1"
                     >
-                      <stop offset="0%" stopColor="var(--warn)" />
-                      <stop offset="100%" stopColor="var(--warn-deep)" />
+                      <stop offset="0%" stopColor="var(--source-bills-cash)" />
+                      <stop offset="100%" stopColor="var(--source-bills-cash-deep)" />
                     </linearGradient>
-                    <pattern
-                      id="lightsOnStripesTeal"
-                      width="7"
-                      height="7"
-                      patternUnits="userSpaceOnUse"
-                      patternTransform="rotate(45)"
-                    >
-                      <rect width="7" height="7" fill="var(--accent-deep)" />
-                      <line x1="0" y1="0" x2="0" y2="7" stroke="var(--lights-on-stripes-teal)" strokeWidth="2.5" />
-                    </pattern>
-                    <pattern
-                      id="lightsOnStripesOrange"
-                      width="7"
-                      height="7"
-                      patternUnits="userSpaceOnUse"
-                      patternTransform="rotate(45)"
-                    >
-                      <rect width="7" height="7" fill="var(--warn-deep)" />
-                      <line x1="0" y1="0" x2="0" y2="7" stroke="var(--lights-on-stripes-orange)" strokeWidth="2.5" />
-                    </pattern>
                   </defs>
                   <CartesianGrid
                     stroke="var(--border)"
@@ -2697,18 +2803,18 @@ function SpendingTrueCostChart({
                   />
                   <Bar
                     cursor="pointer"
-                    dataKey="trueCostLightsOn"
+                    dataKey="trueCostMonthly"
                     name="True cost"
                     stackId="trueCost"
-                    fill="url(#lightsOnStripesTeal)"
-                    shape={trueCostLightsOnShape}
+                    fill="url(#trueCostBarGradient)"
+                    shape={trueCostMonthlyShape}
                   >
                     {chartData.map((d) => (
                       <Cell
                         key={d.monthStr}
-                        fill="url(#lightsOnStripesTeal)"
+                        fill="url(#trueCostBarGradient)"
                         fillOpacity={d.estimate ? 0.3 : 1}
-                        stroke={d.estimate ? "var(--accent-deep)" : "none"}
+                        stroke={d.estimate ? "var(--series-true)" : "none"}
                         strokeWidth={d.estimate ? 1.5 : 0}
                         strokeDasharray={d.estimate ? "4 2" : undefined}
                       />
@@ -2716,18 +2822,37 @@ function SpendingTrueCostChart({
                   </Bar>
                   <Bar
                     cursor="pointer"
-                    dataKey="trueCostRest"
+                    dataKey="trueCostYearly"
                     name="True cost"
                     stackId="trueCost"
-                    fill="url(#trueCostBarGradient)"
+                    fill="var(--source-yearly)"
+                    shape={trueCostYearlyShape}
+                  >
+                    {chartData.map((d) => (
+                      <Cell
+                        key={d.monthStr}
+                        fill="var(--source-yearly)"
+                        fillOpacity={d.estimate ? 0.3 : 1}
+                        stroke={d.estimate ? "var(--source-yearly)" : "none"}
+                        strokeWidth={d.estimate ? 1.5 : 0}
+                        strokeDasharray={d.estimate ? "4 2" : undefined}
+                      />
+                    ))}
+                  </Bar>
+                  <Bar
+                    cursor="pointer"
+                    dataKey="trueCostItems"
+                    name="True cost"
+                    stackId="trueCost"
+                    fill="var(--source-items-teal)"
                     radius={[3, 3, 0, 0]}
                   >
                     {chartData.map((d) => (
                       <Cell
                         key={d.monthStr}
-                        fill="url(#trueCostBarGradient)"
+                        fill="var(--source-items-teal)"
                         fillOpacity={d.estimate ? 0.3 : 1}
-                        stroke={d.estimate ? "var(--accent)" : "none"}
+                        stroke={d.estimate ? "var(--series-true)" : "none"}
                         strokeWidth={d.estimate ? 1.5 : 0}
                         strokeDasharray={d.estimate ? "4 2" : undefined}
                       />
@@ -2764,7 +2889,7 @@ function SpendingTrueCostChart({
                             x={(vb.x ?? 0) + (vb.width ?? 0) - 4}
                             y={(vb.y ?? 0) - (labelProps.offset ?? 16)}
                             textAnchor="end"
-                            fill="var(--accent)"
+                            fill="var(--series-true)"
                             fillOpacity={1}
                             opacity={1}
                             stroke="none"
@@ -2779,27 +2904,28 @@ function SpendingTrueCostChart({
                       }}
                     />
                   </Bar>
-                  {/* Cash out is drawn as three stacked segments
-                      sharing one stack: lights-on at the bottom in
-                      diagonal stripes in the bar's own hue family,
-                      regular cash out in the middle and the month's
-                      one-offs on top in their own red/rose hue. The
-                      segments' Cells carry the same estimate
-                      treatment the single bar's Cells did. */}
+                  {/* Cash out is drawn as four stacked segments
+                      sharing one stack: the source stack — Monthly
+                      bills in the bar's orange gradient, Yearly &
+                      periodic in the shared steel blue, Cash out
+                      items in the pale orange tint — and the
+                      month's one-offs on top in their own muted
+                      red. The segments' Cells carry the same
+                      estimate treatment the single bar's Cells did. */}
                   <Bar
                     cursor="pointer"
-                    dataKey="cashOutLightsOn"
+                    dataKey="cashOutMonthly"
                     name="Cash out"
                     stackId="cashOut"
-                    fill="url(#lightsOnStripesOrange)"
-                    shape={cashOutLightsOnShape}
+                    fill="url(#cashOutBarGradient)"
+                    shape={cashOutMonthlyShape}
                   >
                     {chartData.map((d) => (
                       <Cell
                         key={d.monthStr}
-                        fill="url(#lightsOnStripesOrange)"
+                        fill="url(#cashOutBarGradient)"
                         fillOpacity={d.estimate ? 0.3 : 1}
-                        stroke={d.estimate ? "var(--lights-on-orange)" : "none"}
+                        stroke={d.estimate ? "var(--series-cash)" : "none"}
                         strokeWidth={d.estimate ? 1.5 : 0}
                         strokeDasharray={d.estimate ? "4 2" : undefined}
                       />
@@ -2807,18 +2933,37 @@ function SpendingTrueCostChart({
                   </Bar>
                   <Bar
                     cursor="pointer"
-                    dataKey="cashOutRegular"
+                    dataKey="cashOutYearly"
                     name="Cash out"
                     stackId="cashOut"
-                    fill="url(#cashOutBarGradient)"
+                    fill="var(--source-yearly)"
+                    shape={cashOutYearlyShape}
+                  >
+                    {chartData.map((d) => (
+                      <Cell
+                        key={d.monthStr}
+                        fill="var(--source-yearly)"
+                        fillOpacity={d.estimate ? 0.3 : 1}
+                        stroke={d.estimate ? "var(--source-yearly)" : "none"}
+                        strokeWidth={d.estimate ? 1.5 : 0}
+                        strokeDasharray={d.estimate ? "4 2" : undefined}
+                      />
+                    ))}
+                  </Bar>
+                  <Bar
+                    cursor="pointer"
+                    dataKey="cashOutItems"
+                    name="Cash out"
+                    stackId="cashOut"
+                    fill="var(--source-items-orange)"
                     shape={cashOutBaseShape}
                   >
                     {chartData.map((d) => (
                       <Cell
                         key={d.monthStr}
-                        fill="url(#cashOutBarGradient)"
+                        fill="var(--source-items-orange)"
                         fillOpacity={d.estimate ? 0.3 : 1}
-                        stroke={d.estimate ? "var(--warn)" : "none"}
+                        stroke={d.estimate ? "var(--series-cash)" : "none"}
                         strokeWidth={d.estimate ? 1.5 : 0}
                         strokeDasharray={d.estimate ? "4 2" : undefined}
                       />
@@ -2874,7 +3019,7 @@ function SpendingTrueCostChart({
                         fmt(Math.round(value * 100))
                       }
                       style={{
-                        fill: "var(--warn)",
+                        fill: "var(--series-cash)",
                         fillOpacity: 1,
                         opacity: 1,
                         stroke: "none",
@@ -2947,9 +3092,11 @@ function SpendingTrueCostChart({
           {/* Month detail panel, directly under the chart: the
               full detail for the tapped month, full width, in
               the page flow — nothing floats over the bars. The
-              lines and figures are exactly the ones the floating
-              tooltip used to render, from the same datum, with
-              the same conditions, so no figure changes. */}
+              figures are exactly the ones the floating tooltip
+              used to render, from the same datum, now laid out
+              as a table (one row per source, a column each for
+              True cost and Cash out) instead of run-on lines,
+              so no figure changes. */}
           {selectedDatum != null &&
             (() => {
               const datum = selectedDatum;
@@ -2970,35 +3117,145 @@ function SpendingTrueCostChart({
                       ✕
                     </button>
                   </div>
-                  <p className="tnum mt-0.5 text-[var(--text)]">
-                    True cost {fmt(datum.trueCostCents)} · Cash out{" "}
-                    {fmt(datum.cashOutCents)}
-                  </p>
-                  {datum.trueCostLightsOnCents > 0 &&
-                    datum.trueCostRestCents > 0 && (
-                      <p className="tnum mt-0.5 text-[var(--dim)]">
-                        True cost — Lights on{" "}
-                        {fmt(datum.trueCostLightsOnCents)} · Rest{" "}
-                        {fmt(datum.trueCostRestCents)}
-                      </p>
-                    )}
-                  {(() => {
-                    const parts: string[] = [];
-                    if (datum.cashOutLightsOnCents > 0)
-                      parts.push(
-                        `Lights on ${fmt(datum.cashOutLightsOnCents)}`,
-                      );
-                    if (datum.cashOutRegularCents > 0)
-                      parts.push(`Regular ${fmt(datum.cashOutRegularCents)}`);
-                    if (datum.cashOutOneOffCents > 0)
-                      parts.push(`One-offs ${fmt(datum.cashOutOneOffCents)}`);
-                    if (parts.length < 2) return null;
-                    return (
-                      <p className="tnum mt-0.5 text-[var(--dim)]">
-                        Cash out — {parts.join(" · ")}
-                      </p>
-                    );
-                  })()}
+                  {/* The month's figures as a table: one row per
+                      source, a column each for True cost and Cash
+                      out, so the numbers line up instead of
+                      running on in sentences. The figures are the
+                      same decomposition the Explorer shows,
+                      footing exactly to each bar's total in the
+                      Total row (the Cash out items figure is the
+                      residual on both bases and can be negative,
+                      as in the Explorer). The bars draw these
+                      same parts; only in a month whose bills in
+                      effect plus yearly payments exceed the total
+                      is the drawn Monthly bills part capped at
+                      the total, as the section's ⓘ explains. The
+                      source rows show when either basis had a
+                      by-source line before; the Lights on row
+                      shows when either basis has a lights-on
+                      part, with a dash where that basis has
+                      none. */}
+                  <table className="mt-2 w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border)] text-left">
+                        <th
+                          scope="col"
+                          className="py-1 pr-2 font-medium text-[var(--dim)]"
+                        >
+                          Source
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-1 pl-2 text-right font-medium text-[var(--dim)]"
+                        >
+                          True cost
+                        </th>
+                        <th
+                          scope="col"
+                          className="py-1 pl-2 text-right font-medium text-[var(--dim)]"
+                        >
+                          Cash out
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(datum.monthlyBillsCents > 0 ||
+                        datum.yearlySetAsideCents > 0 ||
+                        datum.yearlyPaidOutCents !== 0) && (
+                        <>
+                          <tr className="border-b border-[var(--border)]">
+                            <th
+                              scope="row"
+                              className="py-1.5 pr-2 text-left font-normal text-[var(--text)]"
+                            >
+                              Monthly bills
+                            </th>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.monthlyBillsCents)}
+                            </td>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.monthlyBillsCents)}
+                            </td>
+                          </tr>
+                          <tr className="border-b border-[var(--border)]">
+                            <th
+                              scope="row"
+                              className="py-1.5 pr-2 text-left font-normal text-[var(--text)]"
+                            >
+                              Yearly &amp; periodic
+                            </th>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.yearlySetAsideCents)}
+                              <span className="block text-xs font-normal text-[var(--dim)]">
+                                set aside
+                              </span>
+                            </td>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.yearlyPaidOutCents)}
+                              <span className="block text-xs font-normal text-[var(--dim)]">
+                                paid out
+                              </span>
+                            </td>
+                          </tr>
+                          <tr className="border-b border-[var(--border)]">
+                            <th
+                              scope="row"
+                              className="py-1.5 pr-2 text-left font-normal text-[var(--text)]"
+                            >
+                              Cash out items
+                            </th>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.everythingElseCents)}
+                            </td>
+                            <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                              {fmt(datum.everythingElseCents)}
+                              {datum.cashOutOneOffCents > 0 && (
+                                <span className="block text-xs font-normal text-[var(--dim)]">
+                                  incl. one-offs{" "}
+                                  {fmt(datum.cashOutOneOffCents)}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        </>
+                      )}
+                      <tr className="border-b border-[var(--border)] font-semibold">
+                        <th
+                          scope="row"
+                          className="py-1.5 pr-2 text-left text-[var(--text)]"
+                        >
+                          Total
+                        </th>
+                        <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                          {fmt(datum.trueCostCents)}
+                        </td>
+                        <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap text-[var(--text)]">
+                          {fmt(datum.cashOutCents)}
+                        </td>
+                      </tr>
+                      {(datum.trueCostLightsOnCents > 0 ||
+                        datum.cashOutLightsOnCents > 0) && (
+                        <tr className="text-[var(--dim)]">
+                          <th
+                            scope="row"
+                            className="py-1.5 pr-2 text-left font-normal"
+                          >
+                            Lights on
+                          </th>
+                          <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap">
+                            {datum.trueCostLightsOnCents > 0
+                              ? fmt(datum.trueCostLightsOnCents)
+                              : "—"}
+                          </td>
+                          <td className="tnum py-1.5 pl-2 text-right whitespace-nowrap">
+                            {datum.cashOutLightsOnCents > 0
+                              ? fmt(datum.cashOutLightsOnCents)
+                              : "—"}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                   {targetMonthlyCents != null && (
                     <p className="tnum mt-0.5 text-[var(--dim)]">
                       Target {fmt(targetMonthlyCents)}/mo
@@ -3062,12 +3319,26 @@ type YearChartDatum = {
   cashOut: number | null;
   trueCostCents: number;
   cashOutCents: number;
-  // The Cash out bar's stacked parts (see splitCashOut): regular
-  // cash out below, the month's one-offs on top; oneOff is 0 in
-  // months with no one-offs recorded.
-  cashOutRegular: number;
+  // The month's exact source figures (the getYearView row's own):
+  // the monthly bills in effect, the yearly & periodic set-aside
+  // and paid out, and the residual cash out items — the same
+  // decomposition the Month-mode chart draws (see stackBySource).
+  monthlyBillsCents: number;
+  yearlySetAsideCents: number;
+  yearlyPaidOutCents: number;
+  everythingElseCents: number;
+  // The bars' drawn source stacks, bottom → top: Monthly bills,
+  // Yearly & periodic, Cash out items; the Cash out bar's one-offs
+  // sit on top, carved out of its items segment (oneOff is 0 in
+  // months with no one-offs recorded). Each stack foots to its
+  // bar's total.
+  trueCostMonthly: number;
+  trueCostYearly: number;
+  trueCostItems: number;
+  cashOutMonthly: number;
+  cashOutYearly: number;
+  cashOutItems: number;
   cashOutOneOff: number;
-  cashOutRegularCents: number;
   cashOutOneOffCents: number;
 };
 
@@ -3077,9 +3348,11 @@ type YearChartDatum = {
    never disagree with them. Only months with data are included,
    matching the panels; a month with data and a real $0 keeps its
    $0 in the tooltip with no bar height. As in the Month-mode
-   chart, a month with one-offs recorded has its Cash out bar
-   split — regular cash out below, one-offs on top in the red/rose
-   hue — and months without one-offs keep the single solid bar. */
+   chart, each bar is stacked by source — Monthly bills, Yearly
+   & periodic (set-aside in True cost, paid out in Cash out),
+   Cash out items — and a month with one-offs recorded has them
+   on top of its Cash out bar in muted red, carved out of
+   the items segment. */
 function YearTrueCostChart({
   year,
   months,
@@ -3096,7 +3369,23 @@ function YearTrueCostChart({
   const chartData: YearChartDatum[] = months
     .filter((m) => m.hasData)
     .map((m) => {
-      const split = splitCashOut(m.cashOutCents, m.oneOffsTotalCents);
+      const tcStack = stackBySource(
+        m.trueCostCents,
+        m.totalMonthlyCents,
+        m.yearlyAccrualCents,
+      );
+      const coStack = stackBySource(
+        m.cashOutCents,
+        m.totalMonthlyCents,
+        m.yearlyPaidOutCents,
+      );
+      // One-offs carve out of the Cash out items segment, as in
+      // the Month-mode chart: at most the segment itself, so the
+      // stack foots to the month's total Cash out.
+      const cashOutOneOffCents = Math.min(
+        Math.max(m.oneOffsTotalCents, 0),
+        Math.max(coStack.itemsCents, 0),
+      );
       return {
         name: m.estimate
           ? `${MONTH_SHORT[m.monthNum - 1] ?? m.month} (est.)`
@@ -3108,10 +3397,18 @@ function YearTrueCostChart({
         cashOut: m.cashOutCents / 100,
         trueCostCents: m.trueCostCents,
         cashOutCents: m.cashOutCents,
-        cashOutRegular: split.regularCents / 100,
-        cashOutOneOff: split.oneOffCents / 100,
-        cashOutRegularCents: split.regularCents,
-        cashOutOneOffCents: split.oneOffCents,
+        monthlyBillsCents: m.totalMonthlyCents,
+        yearlySetAsideCents: m.yearlyAccrualCents,
+        yearlyPaidOutCents: m.yearlyPaidOutCents,
+        everythingElseCents: m.everythingElseCents,
+        trueCostMonthly: tcStack.monthlyCents / 100,
+        trueCostYearly: tcStack.yearlyCents / 100,
+        trueCostItems: tcStack.itemsCents / 100,
+        cashOutMonthly: coStack.monthlyCents / 100,
+        cashOutYearly: coStack.yearlyCents / 100,
+        cashOutItems: (coStack.itemsCents - cashOutOneOffCents) / 100,
+        cashOutOneOff: cashOutOneOffCents / 100,
+        cashOutOneOffCents,
       };
     });
   const hasEstimate = chartData.some((d) => d.estimate);
@@ -3178,7 +3475,10 @@ function YearTrueCostChart({
       </h3>
       <p className="mt-0.5 text-sm text-[var(--dim)]">
         Each month&rsquo;s True cost and Cash out, from the same figures as
-        the panels below. Tap a month to open it.
+        the panels below. Each bar is stacked by source — Monthly bills,
+        Yearly &amp; periodic in blue (set aside in True cost, paid out in
+        Cash out), and the rest as Cash out items — so a spike from a
+        yearly expense shows its blue part. Tap a month to open it.
         {hasEstimate &&
           " An (est.) month is entered ahead and may be revised."}
       </p>
@@ -3200,7 +3500,7 @@ function YearTrueCostChart({
               : null;
           return (
             <li key={d.monthStr}>
-              {`${d.name} ${year}: True cost ${fmt(d.trueCostCents)} · Cash out ${fmt(d.cashOutCents)}${d.cashOutOneOffCents > 0 ? ` · One-offs ${fmt(d.cashOutOneOffCents)} of the Cash out` : ""}${diffCents != null ? ` · Target ${fmt(targetMonthlyCents ?? 0)} · Difference ${fmtSigned(diffCents)} ${vsTargetWord(diffCents)}` : ""}${d.estimate ? " (estimate — entered ahead, may be revised)" : ""}`}
+              {`${d.name} ${year}: True cost ${fmt(d.trueCostCents)} · Cash out ${fmt(d.cashOutCents)}${d.cashOutOneOffCents > 0 ? ` · One-offs ${fmt(d.cashOutOneOffCents)} of the Cash out` : ""}${d.monthlyBillsCents !== 0 || d.yearlySetAsideCents !== 0 || d.yearlyPaidOutCents !== 0 ? ` · By source — Monthly bills ${fmt(d.monthlyBillsCents)} · Yearly & periodic ${fmt(d.yearlySetAsideCents)} set aside in True cost, ${fmt(d.yearlyPaidOutCents)} paid out in Cash out · Cash out items ${fmt(d.everythingElseCents)}` : ""}${diffCents != null ? ` · Target ${fmt(targetMonthlyCents ?? 0)} · Difference ${fmtSigned(diffCents)} ${vsTargetWord(diffCents)}` : ""}${d.estimate ? " (estimate — entered ahead, may be revised)" : ""}`}
             </li>
           );
         })}
@@ -3209,62 +3509,107 @@ function YearTrueCostChart({
             <li>{`Vs target · ${year} · ${recordedYearData.length} recorded month${recordedYearData.length === 1 ? "" : "s"}: total ${fmtSigned(yearTargetTotalDiffCents)} ${vsTargetWord(yearTargetTotalDiffCents)} · average ${fmtSigned(yearTargetAvgDiffCents)}/mo ${vsTargetWord(yearTargetAvgDiffCents)}`}</li>
           )}
       </ul>
-      {/* Legend: names every element of the chart with its
-          value — the two bar series and the dashed target
-          line (which carries no inline label; the legend
-          names it, matching the Month-mode chart). */}
+      {/* Legend: organised by bar, as in the Month-mode
+          chart — one column per bar (True cost left, Cash out
+          right; the two stack back into rows on narrow
+          screens), each column naming that bar's
+          stacked sources with a solid swatch in the colour the
+          segment takes in that bar, plus the dashed target line
+          (which carries no inline label; the legend names it). */}
       <div
         aria-label="Chart legend"
-        className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 text-sm text-[var(--text)]"
+        className="mt-3 flex flex-col gap-y-1.5 text-sm text-[var(--text)]"
       >
-        <span className="inline-flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className="inline-block h-[10px] w-[14px] rounded-[2px]"
-            style={{ background: "linear-gradient(to bottom, var(--accent), var(--accent-deep))" }}
-          />
-          True cost
-        </span>
-        <span className="inline-flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className="inline-block h-[10px] w-[14px] rounded-[2px]"
-            style={{ background: "linear-gradient(to bottom, var(--warn), var(--warn-deep))" }}
-          />
-          Cash out
-        </span>
-        {hasOneOffSplit && (
+        <div className="grid gap-x-8 gap-y-1.5 sm:grid-cols-2">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+          <span className="w-20 shrink-0 font-semibold">True cost</span>
           <span className="inline-flex items-center gap-2">
             <span
               aria-hidden="true"
               className="inline-block h-[10px] w-[14px] rounded-[2px]"
-              style={{ background: "var(--one-offs)" }}
+              style={{ background: "var(--source-bills)" }}
             />
-            One-offs
+            Monthly bills
           </span>
-        )}
-        {targetMonthlyCents != null && (
-          <span className="tnum inline-flex items-center gap-2">
-            <svg
+          <span className="inline-flex items-center gap-2">
+            <span
               aria-hidden="true"
-              width="28"
-              height="6"
-              viewBox="0 0 28 6"
-              className="shrink-0"
-            >
-              <line
-                x1="0"
-                y1="3"
-                x2="28"
-                y2="3"
-                stroke="var(--text)"
-                strokeWidth="1.5"
-                strokeDasharray="6 4"
-                strokeOpacity="0.75"
-              />
-            </svg>
-            {`Target ${fmt(targetMonthlyCents)}/mo`}
+              className="inline-block h-[10px] w-[14px] rounded-[2px]"
+              style={{ background: "var(--source-yearly)" }}
+            />
+            Yearly &amp; periodic
           </span>
+          <span className="inline-flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="inline-block h-[10px] w-[14px] rounded-[2px]"
+              style={{ background: "var(--source-items-teal)" }}
+            />
+            Cash out items
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+          <span className="w-20 shrink-0 font-semibold">Cash out</span>
+          <span className="inline-flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="inline-block h-[10px] w-[14px] rounded-[2px]"
+              style={{ background: "var(--source-bills-cash)" }}
+            />
+            Monthly bills
+          </span>
+          <span className="inline-flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="inline-block h-[10px] w-[14px] rounded-[2px]"
+              style={{ background: "var(--source-yearly)" }}
+            />
+            Yearly &amp; periodic
+          </span>
+          <span className="inline-flex items-center gap-2">
+            <span
+              aria-hidden="true"
+              className="inline-block h-[10px] w-[14px] rounded-[2px]"
+              style={{ background: "var(--source-items-orange)" }}
+            />
+            Cash out items
+          </span>
+          {hasOneOffSplit && (
+            <span className="inline-flex items-center gap-2">
+              <span
+                aria-hidden="true"
+                className="inline-block h-[10px] w-[14px] rounded-[2px]"
+                style={{ background: "var(--one-offs)" }}
+              />
+              One-offs
+            </span>
+          )}
+        </div>
+        </div>
+        {targetMonthlyCents != null && (
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+            <span className="tnum inline-flex items-center gap-2">
+              <svg
+                aria-hidden="true"
+                width="28"
+                height="6"
+                viewBox="0 0 28 6"
+                className="shrink-0"
+              >
+                <line
+                  x1="0"
+                  y1="3"
+                  x2="28"
+                  y2="3"
+                  stroke="var(--text)"
+                  strokeWidth="1.5"
+                  strokeDasharray="6 4"
+                  strokeOpacity="0.75"
+                />
+              </svg>
+              {`Target ${fmt(targetMonthlyCents)}/mo`}
+            </span>
+          </div>
         )}
       </div>
       {/* Below the sm breakpoint the 620px floor is dropped so
@@ -3298,8 +3643,8 @@ function YearTrueCostChart({
                   x2="0"
                   y2="1"
                 >
-                  <stop offset="0%" stopColor="var(--accent)" />
-                  <stop offset="100%" stopColor="var(--accent-deep)" />
+                  <stop offset="0%" stopColor="var(--source-bills)" />
+                  <stop offset="100%" stopColor="var(--source-bills-deep)" />
                 </linearGradient>
                 <linearGradient
                   id="cashOutBarGradientYear"
@@ -3308,8 +3653,8 @@ function YearTrueCostChart({
                   x2="0"
                   y2="1"
                 >
-                  <stop offset="0%" stopColor="var(--warn)" />
-                  <stop offset="100%" stopColor="var(--warn-deep)" />
+                  <stop offset="0%" stopColor="var(--source-bills-cash)" />
+                  <stop offset="100%" stopColor="var(--source-bills-cash-deep)" />
                 </linearGradient>
               </defs>
               <CartesianGrid
@@ -3386,10 +3731,27 @@ function YearTrueCostChart({
                         True cost {fmt(datum.trueCostCents)} · Cash out{" "}
                         {fmt(datum.cashOutCents)}
                       </p>
-                      {datum.cashOutOneOffCents > 0 && (
+                      {(datum.monthlyBillsCents > 0 ||
+                        datum.yearlySetAsideCents > 0) && (
                         <p className="tnum mt-0.5 text-[var(--dim)]">
-                          Regular {fmt(datum.cashOutRegularCents)} · One-offs{" "}
-                          {fmt(datum.cashOutOneOffCents)}
+                          True cost by source — Monthly bills{" "}
+                          {fmt(datum.monthlyBillsCents)} · Yearly &amp;
+                          periodic {fmt(datum.yearlySetAsideCents)} set
+                          aside · Cash out items{" "}
+                          {fmt(datum.everythingElseCents)}
+                        </p>
+                      )}
+                      {(datum.monthlyBillsCents > 0 ||
+                        datum.yearlyPaidOutCents !== 0) && (
+                        <p className="tnum mt-0.5 text-[var(--dim)]">
+                          Cash out by source — Monthly bills{" "}
+                          {fmt(datum.monthlyBillsCents)} · Yearly &amp;
+                          periodic {fmt(datum.yearlyPaidOutCents)} paid
+                          out · Cash out items{" "}
+                          {fmt(datum.everythingElseCents)}
+                          {datum.cashOutOneOffCents > 0
+                            ? ` · One-offs ${fmt(datum.cashOutOneOffCents)} of the items`
+                            : ""}
                         </p>
                       )}
                       {targetMonthlyCents != null && (
@@ -3412,43 +3774,124 @@ function YearTrueCostChart({
                   );
                 }}
               />
+              {/* True cost as three stacked source segments, as
+                  in the Month-mode chart: Monthly bills in the
+                  bar's teal gradient, Yearly & periodic in the
+                  shared steel blue, Cash out items in the pale
+                  teal tint on top. */}
               <Bar
-                dataKey="trueCost"
+                dataKey="trueCostMonthly"
                 name="True cost"
+                stackId="trueCost"
                 fill="url(#trueCostBarGradientYear)"
-                radius={[3, 3, 0, 0]}
                 cursor="pointer"
+                shape={trueCostMonthlyShape}
               >
                 {chartData.map((d) => (
                   <Cell
                     key={d.monthStr}
                     fill="url(#trueCostBarGradientYear)"
                     fillOpacity={d.estimate ? 0.3 : 1}
-                    stroke={d.estimate ? "var(--accent)" : "none"}
+                    stroke={d.estimate ? "var(--series-true)" : "none"}
                     strokeWidth={d.estimate ? 1.5 : 0}
                     strokeDasharray={d.estimate ? "4 2" : undefined}
                   />
                 ))}
               </Bar>
-              {/* Cash out as two stacked segments, as in the
-                  Month-mode chart: regular cash out below, the
-                  month's one-offs on top in the red/rose hue; a
-                  month with no one-offs is just the regular
-                  segment, exactly as the old single bar rendered. */}
               <Bar
-                dataKey="cashOutRegular"
+                dataKey="trueCostYearly"
+                name="True cost"
+                stackId="trueCost"
+                fill="var(--source-yearly)"
+                cursor="pointer"
+                shape={trueCostYearlyShape}
+              >
+                {chartData.map((d) => (
+                  <Cell
+                    key={d.monthStr}
+                    fill="var(--source-yearly)"
+                    fillOpacity={d.estimate ? 0.3 : 1}
+                    stroke={d.estimate ? "var(--source-yearly)" : "none"}
+                    strokeWidth={d.estimate ? 1.5 : 0}
+                    strokeDasharray={d.estimate ? "4 2" : undefined}
+                  />
+                ))}
+              </Bar>
+              <Bar
+                dataKey="trueCostItems"
+                name="True cost"
+                stackId="trueCost"
+                fill="var(--source-items-teal)"
+                radius={[3, 3, 0, 0]}
+                cursor="pointer"
+              >
+                {chartData.map((d) => (
+                  <Cell
+                    key={d.monthStr}
+                    fill="var(--source-items-teal)"
+                    fillOpacity={d.estimate ? 0.3 : 1}
+                    stroke={d.estimate ? "var(--series-true)" : "none"}
+                    strokeWidth={d.estimate ? 1.5 : 0}
+                    strokeDasharray={d.estimate ? "4 2" : undefined}
+                  />
+                ))}
+              </Bar>
+              {/* Cash out as the same source stack, with the
+                  month's one-offs on top in muted red,
+                  carved out of the items segment; a month with
+                  no one-offs is just the three source segments. */}
+              <Bar
+                dataKey="cashOutMonthly"
                 name="Cash out"
                 stackId="cashOut"
                 fill="url(#cashOutBarGradientYear)"
                 cursor="pointer"
-                shape={cashOutBaseShape}
+                shape={cashOutMonthlyShape}
               >
                 {chartData.map((d) => (
                   <Cell
                     key={d.monthStr}
                     fill="url(#cashOutBarGradientYear)"
                     fillOpacity={d.estimate ? 0.3 : 1}
-                    stroke={d.estimate ? "var(--warn)" : "none"}
+                    stroke={d.estimate ? "var(--series-cash)" : "none"}
+                    strokeWidth={d.estimate ? 1.5 : 0}
+                    strokeDasharray={d.estimate ? "4 2" : undefined}
+                  />
+                ))}
+              </Bar>
+              <Bar
+                dataKey="cashOutYearly"
+                name="Cash out"
+                stackId="cashOut"
+                fill="var(--source-yearly)"
+                cursor="pointer"
+                shape={cashOutYearlyShape}
+              >
+                {chartData.map((d) => (
+                  <Cell
+                    key={d.monthStr}
+                    fill="var(--source-yearly)"
+                    fillOpacity={d.estimate ? 0.3 : 1}
+                    stroke={d.estimate ? "var(--source-yearly)" : "none"}
+                    strokeWidth={d.estimate ? 1.5 : 0}
+                    strokeDasharray={d.estimate ? "4 2" : undefined}
+                  />
+                ))}
+              </Bar>
+              <Bar
+                dataKey="cashOutItems"
+                name="Cash out"
+                stackId="cashOut"
+                fill="var(--source-items-orange)"
+                cursor="pointer"
+                shape={cashOutBaseShape}
+              >
+                {chartData.map((d) => (
+                  <Cell
+                    key={d.monthStr}
+                    fill="var(--source-items-orange)"
+                    fillOpacity={d.estimate ? 0.3 : 1}
+                    stroke={d.estimate ? "var(--series-cash)" : "none"}
                     strokeWidth={d.estimate ? 1.5 : 0}
                     strokeDasharray={d.estimate ? "4 2" : undefined}
                   />
@@ -4015,12 +4458,17 @@ export function App() {
     setFold.mutate({ id: `spending.cashout.${m}`, open: next });
   };
   /* Monthly cash out list window + year filter (display only):
-     the month list shows one selected year's months, newest
-     first, with only the latest 6 rows until "Show older months"
-     is tapped. The year defaults to the current year (falling
-     back to the newest year present when the current year has
-     no months yet). Neither control changes any data — they
-     only choose which of the already-computed rows render. */
+     the Year dropdown's default choice is "Last 3 months" —
+     the 3 newest months that have data (an entered total or
+     items), newest first, taken from the data rather than the
+     year boundary so they can span two years (e.g. November
+     and December 2026 with January 2027). Picking a specific
+     year instead shows that year's months, with only the
+     latest 6 rows until "Show older months" is tapped (in
+     "Last 3 months" the same toggle opens the full list of
+     months with data). Neither control changes any data —
+     they only choose which of the already-computed rows
+     render. */
   const [cashOutYearSel, setCashOutYearSel] = useState<string | null>(null);
   const [cashOutShowOlder, setCashOutShowOlder] = useState(false);
   const [showItemForm, setShowItemForm] = useState(false);
@@ -4045,7 +4493,20 @@ export function App() {
   const [iDesc, setIDesc] = useState("");
   const [iDollars, setIDollars] = useState("");
   const [iNote, setINote] = useState("");
+  // "Repeats every month" checkbox on the item form: a flagged
+  // item is copied into each new month when that month's first
+  // item is added (server-side, in addCashOutItem).
+  const [iRecurring, setIRecurring] = useState(false);
   const [itemError, setItemError] = useState("");
+  // Duplicate guard for the Add item submit: one submission key
+  // per distinct payload, kept across retries of the SAME
+  // payload — a save whose success response was lost (slow or
+  // dropped connection) retries with the same key, and the
+  // server returns the original item instead of inserting a
+  // second copy. Editing any field mints a fresh key, so a
+  // genuinely different item is never blocked. Same shape as
+  // the import panel's pendingBatchKeyRef.
+  const pendingItemKeyRef = useRef<{ payload: string; key: string } | null>(null);
 
   /* monthly bills state */
   const [showBillForm, setShowBillForm] = useState(false);
@@ -4532,7 +4993,7 @@ export function App() {
   const upsertSummary = useMutation({
     mutationFn: (input: ApiRequest<typeof api, "upsertMonthlySummary">) =>
       api.upsertMonthlySummary(input),
-    onSuccess: (r) => {
+    onSuccess: (r, input) => {
       if (!r.ok) {
         // CAS refusal (build v65, F15): keep the form open and
         // show why instead of closing over the newer value.
@@ -4540,6 +5001,7 @@ export function App() {
         return;
       }
       invalidate();
+      revealCashOutMonth(input.month);
       setShowSummaryForm(false);
       setSummaryEpoch(null);
       setSDollars("");
@@ -4557,13 +5019,72 @@ export function App() {
     },
     onError: (e) => setActionMsg(e.message),
   });
+  /* Bring a just-saved cash-out month into view in the Monthly
+     cash out list: point the Year filter at the saved month's
+     year and open the older-months window when the month sits
+     beyond the recent rows, so a save into another year (or an
+     older month) never looks lost — the list used to stay on the
+     year on screen and the new row stayed hidden (2026-11-25:
+     a January 2027 item saved while Year 2026 was selected
+     appeared to vanish). Display only; no data changes. The
+     recent-rows count mirrors CASH_OUT_RECENT_COUNT below.
+     One exception: in the dropdown's "Last 3 months" mode, a
+     saved month that already sits inside that mode's window
+     leaves the filter untouched — the jump used to fire on
+     EVERY save, so editing a visible row in "Last 3 months"
+     kicked the list into the saved month's year view
+     (reported 2026-11-25). A saved month outside the window
+     still jumps to its year, exactly as before, so a save
+     never looks lost from either mode. The mode test mirrors
+     the cashOutLast3Mode derivation in the render below
+     (default / the "last3" choice / a year no longer in the
+     data all mean "Last 3 months"). */
+  function revealCashOutMonth(savedMonth: string) {
+    // Every month with data, newest first, with the saved
+    // month inserted in position when it is new to the
+    // loaded list.
+    const allMonths = [...(data?.cashOutMonths ?? [])]
+      .reverse()
+      .map((cm) => cm.month);
+    if (!allMonths.includes(savedMonth)) {
+      allMonths.push(savedMonth);
+      allMonths.sort().reverse();
+    }
+    const knownYears = [...new Set(allMonths.map((m) => m.slice(0, 4)))];
+    const inLast3Mode =
+      cashOutYearSel == null ||
+      cashOutYearSel === "last3" ||
+      !knownYears.includes(cashOutYearSel);
+    if (inLast3Mode) {
+      // The mode's window: the 3 newest months with data, or
+      // every month when "Show older months" is open.
+      const windowMonths = cashOutShowOlder
+        ? allMonths
+        : allMonths.slice(0, 3);
+      if (windowMonths.includes(savedMonth)) return;
+    }
+    setCashOutYearSel(savedMonth.slice(0, 4));
+    const yearMonths = allMonths.filter(
+      (m) => m.slice(0, 4) === savedMonth.slice(0, 4),
+    );
+    if (yearMonths.indexOf(savedMonth) >= 6) setCashOutShowOlder(true);
+  }
   const addCashOutItem = useMutation({
     mutationFn: (input: ApiRequest<typeof api, "addCashOutItem">) =>
       api.addCashOutItem(input),
-    onSuccess: (_r, input) => {
+    onSuccess: (r, input) => {
       invalidate();
       resetItemForm();
       setCashOutMonthExpanded(input.month, true);
+      revealCashOutMonth(input.month);
+      // First item in a new month: say so when repeating items
+      // were copied in alongside it, so their appearance in the
+      // list is never a surprise.
+      if (r.autoAdded > 0) {
+        setActionMsg(
+          `${r.autoAdded} repeating item${r.autoAdded === 1 ? "" : "s"} added to ${monthLabel(input.month)} automatically.`,
+        );
+      }
     },
     onError: (e) => setItemError(e.message),
   });
@@ -4580,6 +5101,7 @@ export function App() {
       invalidate();
       resetItemForm();
       setCashOutMonthExpanded(input.month, true);
+      revealCashOutMonth(input.month);
     },
     onError: (e) => setItemError(e.message),
   });
@@ -5210,6 +5732,12 @@ export function App() {
 
   function resetItemForm() {
     setShowItemForm(false);
+    // The next form session starts a new submission: drop the
+    // pending key so deliberately re-adding an identical item
+    // later mints a fresh key and inserts normally. A retry
+    // after an error never comes through here (the form stays
+    // open), so the response-loss retry keeps its key.
+    pendingItemKeyRef.current = null;
     setItemFormAnchor("top");
     setEditingItemId(null);
     setEditingItemBase(null);
@@ -5218,6 +5746,7 @@ export function App() {
     setIDesc("");
     setIDollars("");
     setINote("");
+    setIRecurring(false);
     setItemError("");
   }
 
@@ -5245,6 +5774,10 @@ export function App() {
       (p) => p.description === v,
     );
     if (!match) return;
+    // A name whose most recent item repeats monthly starts
+    // with the Repeats box checked, matching that item — the
+    // user can still uncheck it for a one-off use of the name.
+    setIRecurring(match.recurring);
     if (!iDollars.trim()) setIDollars(String(match.amountCents / 100));
     const m = iDate.slice(0, 7);
     if (/^\d{4}-(0[1-9]|1[0-2])$/.test(m)) {
@@ -5262,6 +5795,7 @@ export function App() {
       amountCents: it.amountCents,
       note: it.note ?? null,
       day: it.day,
+      recurring: it.recurring,
     });
     // Build v121 (F3): freeze the restore epoch with the base.
     setEditingItemEpoch(data?.restoreEpoch ?? 0);
@@ -5270,12 +5804,31 @@ export function App() {
     setIDesc(it.description);
     setIDollars(String(it.amountCents / 100));
     setINote(it.note ?? "");
+    setIRecurring(it.recurring);
     setItemError("");
     setCashOutMonthExpanded(it.month, true);
   }
 
+  /* The submission key for one Add item payload (see
+     pendingItemKeyRef): the same payload keeps its key across
+     retries; any change to the payload mints a fresh key. */
+  function itemSubmitKey(payloadJson: string): string {
+    const pending = pendingItemKeyRef.current;
+    if (pending && pending.payload === payloadJson) return pending.key;
+    const key =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `cashout-item-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    pendingItemKeyRef.current = { payload: payloadJson, key };
+    return key;
+  }
+
   function submitItem(e: FormEvent) {
     e.preventDefault();
+    // Duplicate guard (client half): while a save is in flight
+    // this submit is a no-op, so a slow response can never be
+    // submitted twice from this form.
+    if (addCashOutItem.isPending || updateCashOutItem.isPending) return;
     const cents = parseDollars(iDollars);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(iDate)) {
       setItemError("Pick the date the cash went out.");
@@ -5307,6 +5860,7 @@ export function App() {
       description: iDesc.trim(),
       amountCents: cents,
       note: iNote.trim() ? iNote.trim() : null,
+      recurring: iRecurring,
     };
     if (editingItemId)
       updateCashOutItem.mutate({
@@ -5315,7 +5869,11 @@ export function App() {
         baseEpoch: editingItemEpoch ?? 0,
         ...(editingItemBase ? { base: editingItemBase } : {}),
       });
-    else addCashOutItem.mutate(input);
+    else
+      addCashOutItem.mutate({
+        ...input,
+        clientKey: itemSubmitKey(JSON.stringify(input)),
+      });
   }
 
   function toggleCashOutMonth(m: string) {
@@ -5752,7 +6310,7 @@ export function App() {
         aria-label="Spending view"
         aria-pressed={topView === "spending"}
         onClick={() => setTopView("spending")}
-        className={`px-4 py-2 text-sm font-medium ${topView === "spending" ? "bg-[var(--accent)] text-white" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
+        className={`px-4 py-2 text-sm font-medium ${topView === "spending" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
       >
         Spending
       </button>
@@ -5761,7 +6319,7 @@ export function App() {
         aria-label="Net Worth view"
         aria-pressed={topView === "networth"}
         onClick={() => setTopView("networth")}
-        className={`px-4 py-2 text-sm font-medium ${topView === "networth" ? "bg-[var(--accent)] text-white" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
+        className={`px-4 py-2 text-sm font-medium ${topView === "networth" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
       >
         Net Worth
       </button>
@@ -5770,7 +6328,7 @@ export function App() {
         aria-label="Retirement view"
         aria-pressed={topView === "retirement"}
         onClick={() => setTopView("retirement")}
-        className={`px-4 py-2 text-sm font-medium ${topView === "retirement" ? "bg-[var(--accent)] text-white" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
+        className={`px-4 py-2 text-sm font-medium ${topView === "retirement" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
       >
         Retirement
       </button>
@@ -5779,7 +6337,7 @@ export function App() {
         aria-label="Tax Plan view"
         aria-pressed={topView === "roth"}
         onClick={() => setTopView("roth")}
-        className={`px-4 py-2 text-sm font-medium ${topView === "roth" ? "bg-[var(--accent)] text-white" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
+        className={`px-4 py-2 text-sm font-medium ${topView === "roth" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
       >
         Tax Plan
       </button>
@@ -5788,7 +6346,7 @@ export function App() {
         aria-label="Playground view"
         aria-pressed={topView === "playground"}
         onClick={() => setTopView("playground")}
-        className={`px-4 py-2 text-sm font-medium ${topView === "playground" ? "bg-[var(--accent)] text-white" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
+        className={`px-4 py-2 text-sm font-medium ${topView === "playground" ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--text)] hover:text-[var(--accent)]"}`}
       >
         Playground
       </button>
@@ -5803,6 +6361,11 @@ export function App() {
      switcher shrinks and wraps its own buttons inside its box,
      so the icon stays on the switcher's row, vertically centred
      beside it, instead of dropping to a row of its own. */
+  /* The ticker strip sits directly under the top bar on every
+     view (Spending, Net Worth, Retirement, Tax Plan, Playground):
+     one shared element, rendered by each view's branch below. */
+  const tickerStrip = <TickerStrip />;
+
   const topBar = (
     <div className="flex flex-nowrap items-center justify-center gap-2 pt-4">
       <span aria-hidden="true" className="hidden w-[38px] shrink-0 sm:block" />
@@ -5817,6 +6380,7 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main className="mx-auto w-full max-w-5xl px-4 pb-16">
           {topBar}
+          {tickerStrip}
           <NetWorthView />
         </main>
       </div>
@@ -5829,6 +6393,7 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main className="mx-auto w-full max-w-5xl px-4 pb-16">
           {topBar}
+          {tickerStrip}
           <RetirementCalc />
         </main>
       </div>
@@ -5841,6 +6406,7 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main className="mx-auto w-full max-w-5xl px-4 pb-16">
           {topBar}
+          {tickerStrip}
           <RothConversion
             jumpTarget={rothJumpTarget}
             onJumpConsumed={() => setRothJumpTarget(null)}
@@ -5856,6 +6422,7 @@ export function App() {
         <SafeAreaTopScrim backgroundColor="var(--bg)" />
         <main className="mx-auto w-full max-w-5xl px-4 pb-16">
           {topBar}
+          {tickerStrip}
           <Playground
             onJumpToYourMoney={() => {
               setRothJumpTarget({
@@ -5905,29 +6472,40 @@ export function App() {
   const viewedCashOutMonth =
     (data?.cashOutMonths ?? []).find((cm) => cm.month === month) ?? null;
   const cashOutListedMonths = [...(data?.cashOutMonths ?? [])].reverse();
-  // Year filter + recent-6 window over the listed months
-  // (display only): the years present in the data, newest
-  // first; the selected year defaults to the current year,
-  // or to the newest year present when the current year has
-  // no months. Within the selected year only the latest 6
-  // rows render until "Show older months" is tapped.
+  // Year filter + recent window over the listed months
+  // (display only): the listed months are exactly the months
+  // with data (an entered total or items), newest first. The
+  // dropdown's default choice, "Last 3 months", scopes the
+  // list to those months across all years, so the window is
+  // the last 3 months with data even when they span a year
+  // boundary; picking a specific year scopes it to that
+  // year's months instead. Until "Show older months" is
+  // tapped only the latest rows of the scope render — 3 in
+  // "Last 3 months", 6 within a selected year.
   const cashOutYears = [
     ...new Set(cashOutListedMonths.map((cm) => cm.month.slice(0, 4))),
   ];
-  const cashOutThisYear = currentMonth().slice(0, 4);
-  const cashOutSelectedYear =
-    cashOutYearSel != null && cashOutYears.includes(cashOutYearSel)
-      ? cashOutYearSel
-      : cashOutYears.includes(cashOutThisYear)
-        ? cashOutThisYear
-        : (cashOutYears[0] ?? cashOutThisYear);
-  const cashOutYearMonths = cashOutListedMonths.filter(
-    (cm) => cm.month.slice(0, 4) === cashOutSelectedYear,
-  );
+  const CASH_OUT_LAST3 = "last3";
+  const cashOutLast3Mode =
+    cashOutYearSel == null ||
+    cashOutYearSel === CASH_OUT_LAST3 ||
+    !cashOutYears.includes(cashOutYearSel);
+  const cashOutSelectedYear = cashOutLast3Mode
+    ? CASH_OUT_LAST3
+    : cashOutYearSel;
+  const cashOutScopeMonths = cashOutLast3Mode
+    ? cashOutListedMonths
+    : cashOutListedMonths.filter(
+        (cm) => cm.month.slice(0, 4) === cashOutSelectedYear,
+      );
   const CASH_OUT_RECENT_COUNT = 6;
+  const CASH_OUT_LAST3_COUNT = 3;
+  const cashOutRecentCount = cashOutLast3Mode
+    ? CASH_OUT_LAST3_COUNT
+    : CASH_OUT_RECENT_COUNT;
   const cashOutWindowMonths = cashOutShowOlder
-    ? cashOutYearMonths
-    : cashOutYearMonths.slice(0, CASH_OUT_RECENT_COUNT);
+    ? cashOutScopeMonths
+    : cashOutScopeMonths.slice(0, cashOutRecentCount);
   // A month whose summary or item form is open keeps its row
   // rendered even when the window or the year filter would
   // hide it, so an open form never loses the row it renders in.
@@ -6003,6 +6581,15 @@ export function App() {
         <label htmlFor="ci-note" className={labelCls}>Note (optional)</label>
         <input {...FIELDS.addCashOutItem.note} id="ci-note" type="text" className={inputCls} value={iNote} onChange={(e) => setINote(e.target.value)} placeholder="Any detail worth remembering" />
       </div>
+      <label className="flex items-start gap-2 text-sm text-[var(--text)]">
+        <input id="ci-recurring" type="checkbox" className="mt-0.5" checked={iRecurring} onChange={(e) => setIRecurring(e.target.checked)} />
+        <span>
+          <strong>Repeats every month</strong> — when you add the
+          first item to a new month, this item is added to it
+          automatically with the same amount and day. Uncheck it
+          on the newest month's copy to stop it repeating.
+        </span>
+      </label>
       <p className="text-sm text-[var(--dim)]">
         Items roll up: the sum of {monthLabel(iDate.slice(0, 7) || month)}'s
         items becomes that month's cash out everywhere — Quick
@@ -6011,7 +6598,11 @@ export function App() {
       {itemError && <p className="text-sm text-[var(--bad)]">{itemError}</p>}
       <div className="flex gap-2">
         <button type="submit" className={btnPrimary} disabled={addCashOutItem.isPending || updateCashOutItem.isPending}>
-          {editingItemId ? "Save changes" : "Add item"}
+          {addCashOutItem.isPending || updateCashOutItem.isPending
+            ? "Saving…"
+            : editingItemId
+              ? "Save changes"
+              : "Add item"}
         </button>
         <button type="button" className={btnGhost} onClick={resetItemForm}>
           Cancel
@@ -6025,6 +6616,7 @@ export function App() {
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
       <main className="mx-auto w-full max-w-5xl px-4 pb-16">
         {topBar}
+        {tickerStrip}
         <h2 className="display mt-5 text-3xl font-semibold">Spending</h2>
         {/* month nav — in Month mode the month picker lives in the
             Quick view section header below (the header row itself is
@@ -6948,6 +7540,7 @@ export function App() {
                         setCashOutShowOlder(false);
                       }}
                     >
+                      <option value={CASH_OUT_LAST3}>Last 3 months</option>
                       {cashOutYears.map((y) => (
                         <option key={y} value={y}>
                           {y}
@@ -6973,7 +7566,10 @@ export function App() {
                   becomes that month's cash out. If a month has both, the
                   items win and the entered total stays below as a reference
                   so you can reconcile the difference; deleting all the items
-                  returns the month to its entered total.
+                  returns the month to its entered total. An item checked
+                  "Repeats every month" is copied into a new month
+                  automatically — with its latest amount and day — as soon
+                  as you add that month's first item.
                 </p>
               </Explainer>
 
@@ -7110,6 +7706,11 @@ export function App() {
                                           <span className="text-sm text-[var(--dim)] opacity-40">
                                             · paid on the {ordinalDay(it.day)}
                                           </span>
+                                          {it.recurring && (
+                                            <span className="text-sm text-[var(--accent)]">
+                                              {" "}· Repeats monthly
+                                            </span>
+                                          )}
                                         </p>
                                         {it.note && (
                                           <p className="text-xs text-[var(--dim)]">{it.note}</p>
@@ -7178,7 +7779,7 @@ export function App() {
                     );
                   })}
                 </ul>
-                {cashOutYearMonths.length > CASH_OUT_RECENT_COUNT && (
+                {cashOutScopeMonths.length > cashOutRecentCount && (
                   <button
                     type="button"
                     className={`${btnGhost} mt-3`}
@@ -9856,6 +10457,10 @@ function ImportPanel({
           description: it.description,
           amountCents: it.amountCents,
           note: null,
+          // This save writes the month's exact proposed set
+          // (after clearing it above), so the first-item
+          // recurring auto-add must not add copies on top.
+          skipRecurringCopy: true,
         });
       }
       // Build v65 (F15): the base is the month's recorded

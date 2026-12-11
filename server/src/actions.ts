@@ -429,6 +429,20 @@ const dateString = z
    window. */
 const KEY_CHECK_SETTING = "encryption_key_check_v1";
 const KEY_CHECK_PLAINTEXT = "hatch-encryption-check-v1";
+// Ticker strip (2026-12-10): the user's own Alpaca paper-account
+// key pair, entered by the user in the strip's Settings dialog and
+// stored as ONE encrypted JSON value under this settings key —
+// encrypted at rest like every other user-entered value, decrypted
+// only server-side at fetch time, never returned to the client
+// (getAlpacaSettings returns only a last-4 mask of the key ID) and
+// never logged. The strip's symbol list lives under its own
+// encrypted settings key the same way. Both keys are listed in
+// restoreCore's ENCRYPTED_AT_REST_SETTING_KEYS and in the backup
+// export's decrypt branch, so a backup carries them decrypted
+// (like every other figure) and a restore re-encrypts them under
+// the destination key.
+const ALPACA_KEYS_SETTING = "alpaca_keys_v1";
+const TICKER_SYMBOLS_SETTING = "ticker_strip_symbols_v1";
 let cachedKeyBase64: string | null = null;
 let cachedCryptoKey: CryptoKey | null = null;
 
@@ -889,6 +903,10 @@ const cashOutItemOut = z.object({
   // Day of the month the cash went out (1–31, validated against
   // the month's real length by the writers). Display/order only.
   day: z.number(),
+  // "Repeats every month": when the first item is added to a
+  // month with no items yet, every active recurring item is
+  // copied into that month (see addCashOutItem).
+  recurring: z.boolean(),
 });
 
 /* The day rule for cash-out item writers: the day must be a real
@@ -912,9 +930,36 @@ const cashOutItemFields = {
   note: longNoteField.nullable().default(null),
   // New items default to day 1 when no day is supplied.
   day: z.number().int().min(1).max(31).default(1),
+  // "Repeats every month" — absent means not recurring, so
+  // pre-flag callers keep their exact behaviour.
+  recurring: z.boolean().default(false),
 };
 
-const cashOutItemInput = z.object(cashOutItemFields).superRefine(refineCashOutDay);
+/* The add form's request shape: the shared item fields plus an
+   optional submission key (duplicate guard — see the cash-out
+   item submission key note above the Actions map). Same key
+   shape as the import batch key (build v64, F02). Absent = the
+   pre-guard behaviour exactly. */
+const cashOutItemClientKeyField = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+  .optional();
+
+const cashOutItemAddInput = z
+  .object({
+    ...cashOutItemFields,
+    clientKey: cashOutItemClientKeyField,
+    // Bulk writers that replace a month's whole item set (the
+    // import comparison's proposal save) opt out of the
+    // first-item recurring auto-add: they write the month's
+    // exact set themselves, so copies would pollute it. The
+    // item form never sends this — absent means the auto-add
+    // runs exactly as the user asked.
+    skipRecurringCopy: z.boolean().default(false),
+  })
+  .superRefine(refineCashOutDay);
 
 const cashOutItemUpdateInput = z
   .object({
@@ -936,6 +981,7 @@ const cashOutItemUpdateInput = z
         amountCents: z.number().int().nonnegative(),
         note: longNoteField.nullable(),
         day: z.number().int().min(1).max(31),
+        recurring: z.boolean(),
       })
       .optional(),
   })
@@ -986,6 +1032,18 @@ const dashboardHistoryRowOut = z.object({
   cashOutCents: z.number(),
   smoothedCents: z.number(),
   yearlyLumpsCents: z.number(),
+  // The month's source figures for the chart's stacked bars
+  // (build v502): the monthly bills in effect that month
+  // (monthlyTotalForMonth) and the yearly & periodic set-aside
+  // (accrualForMonth). With yearlyLumpsCents (the settlement-basis
+  // paid out) they decompose each bar by source exactly as the
+  // Explorer does: Cash out = monthly bills + yearly paid out +
+  // everything else, True cost = monthly bills + set-asides +
+  // everything else, the residual being cashOutCents −
+  // monthlyBillsCents − yearlyLumpsCents on both bases. Already
+  // inside smoothedCents/cashOutCents, presented not added.
+  monthlyBillsCents: z.number(),
+  yearlyAccrualCents: z.number(),
   oneOffTotalCents: z.number(),
   // The month's keep-lights-on cost on the header's definition
   // (lights-on monthly bills in effect that month + lights-on
@@ -1024,7 +1082,12 @@ type MonthlyBillRow = Omit<RawMonthlyBillRow, "amountCents"> & { amountCents: nu
 type RawOneOffRow = typeof schema.monthlyOneOffs.$inferSelect;
 type OneOffRow = Omit<RawOneOffRow, "amountCents"> & { amountCents: number };
 type RawCashOutItemRow = typeof schema.monthlyCashOutItems.$inferSelect;
-type CashOutItemRow = Omit<RawCashOutItemRow, "amountCents"> & { amountCents: number };
+type CashOutItemRow = Omit<RawCashOutItemRow, "amountCents" | "recurring"> & {
+  amountCents: number;
+  // Stored as a 0/1 integer, exposed as a boolean like the
+  // bills' keepLightsOn flag.
+  recurring: boolean;
+};
 
 async function loadAll(ctx: Ctx) {
   const db = ctx.db<typeof schema>();
@@ -1233,6 +1296,7 @@ async function loadAll(ctx: Ctx) {
       description: await decryptStr(key, r.description, "monthly_cash_out_items.description"),
       amountCents: await decryptNum(key, r.amountCents as unknown, "monthly_cash_out_items.amount_cents"),
       note: await decryptNullable(key, r.note, "monthly_cash_out_items.note"),
+      recurring: r.recurring === 1,
     };
     cashOutItems.push(plain);
     if ((await needsRebind(key, r.description, "monthly_cash_out_items.description")) || (await needsRebind(key, r.amountCents, "monthly_cash_out_items.amount_cents")) || (await needsRebind(key, r.note, "monthly_cash_out_items.note"))) {
@@ -1904,7 +1968,14 @@ async function buildBackupPayload(
               r.key === "retirement_calc_baseline_v1" ||
               r.key === "roth_conversion_inputs_v1" ||
               r.key === DECEMBER_STATE_KEY ||
-              r.key === ROTH_UI_STATE_KEY
+              r.key === ROTH_UI_STATE_KEY ||
+              // The ticker strip's Alpaca keys and symbol list
+              // (2026-12-10) are stored encrypted like the blobs
+              // above, so they export decrypted too — a backup is
+              // the user's own file, and a cross-key restore must
+              // not strand the strip's keys as foreign ciphertext.
+              r.key === ALPACA_KEYS_SETTING ||
+              r.key === TICKER_SYMBOLS_SETTING
             ? await decryptStr(key, r.value, settingContext(r.key))
             : r.key === IMPORT_SETTINGS_KEY ||
                 r.key === NW_IMPORT_SETTINGS_KEY ||
@@ -2003,6 +2074,7 @@ async function buildBackupPayload(
       amountCents: o.amountCents,
       note: o.note ?? null,
       day: o.day,
+      recurring: o.recurring ? 1 : 0,
       createdAt: backupTsToMs(o.createdAt),
     })),
     nwAccounts: nwAccountsExport,
@@ -3613,7 +3685,7 @@ const rothTaxReturnResponse = z.object({
 // expected contract version from this same constant instead of
 // hard-coding a number that silently stales on the next bump
 // (round-7 fix H-1).
-export const API_CONTRACT_VERSION = 166;
+export const API_CONTRACT_VERSION = 171;
 const ENGINE_VERSION = "engine-3";
 
 const provenanceOut = z.object({
@@ -7022,11 +7094,12 @@ const ACTION_PURPOSES: Record<string, string> = {
   addMonthlyOneOff: "Record a one-off expense against a month.",
   updateMonthlyOneOff: "Edit a recorded one-off expense. Returns { ok: false, reason } when the id does not exist. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
   deleteMonthlyOneOff: "Delete a recorded one-off expense. Returns { ok: false, reason } when the id does not exist. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
-  addCashOutItem: "Add an itemized cash-out line to a month.",
+  addCashOutItem: "Add an itemized cash-out line to a month. Accepts an optional client submission key (clientKey): a repeat call with the same key and the same item returns the original item's id and inserts nothing (the response-loss retry guard, mirroring importTransactions' batchKey); the same key with a different item is refused and inserts nothing. Omitting the key keeps the pre-guard behaviour. An item may be flagged recurring ('Repeats every month'): when an add is the FIRST item in its month, every active recurring item from earlier months is also copied into the month (same amount and note, day clamped to the new month's length) and the response's autoAdded counts them. Active is per description: the most recent earlier item with that exact name decides — flagged copies in, unflagged does not; the added item's own name is never duplicated. Copies are themselves flagged recurring.",
   updateCashOutItem: "Edit an itemized cash-out line. Returns { ok: false, reason } when the id does not exist. Compare-and-swap (build v65): when the caller supplies `base` (the item as loaded), the write is a guarded update that applies only where the stored row still equals the base fields; a mismatch returns { ok: false, conflict: true, reason } and the stored newer value stays intact. Omitting `base` keeps the legacy unchecked write. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
   deleteCashOutItem: "Delete an itemized cash-out line from a month. Returns { ok: false, reason } when the id does not exist. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
-  copyCashOutItems: "Copy one month's itemized cash-out lines into another month. Items already present in the target month — same description, amount, day, and note — are skipped, so copying twice never double-counts a month. A copied item's day is clamped to the target month's real length. Returns { ok: false, reason } when the two months are the same or the source month has no items. Epoch-checked like its sibling item writers: when the caller supplies `baseEpoch`, the copy is refused when a backup restore has advanced the stored epoch since the load. (The Spending view's 'Same as last month' button that called this was removed on 2026-11-17 after it polluted November 2026; the action itself remains published for API callers.)",
+  copyCashOutItems: "Copy one month's itemized cash-out lines into another month. Items already present in the target month — same description, amount, day, and note — are skipped, so copying twice never double-counts a month. A copied item's day is clamped to the target month's real length, and a copied item keeps its recurring ('Repeats every month') flag. Returns { ok: false, reason } when the two months are the same or the source month has no items. Epoch-checked like its sibling item writers: when the caller supplies `baseEpoch`, the copy is refused when a backup restore has advanced the stored epoch since the load. (The Spending view's 'Same as last month' button that called this was removed on 2026-11-17 after it polluted November 2026; the action itself remains published for API callers.)",
   undoQuickCopyNov2026: "One-time data repair (2026-11-17): delete the November 2026 cash-out items that the removed 'Same as last month' quick action copied in from October 2026 — a November item is deleted only when an October 2026 item matches it exactly on description, amount, day, and note, the copy's own signature. November's own items never match an October item on all four fields, so they are untouched. Idempotent: a repeat call after the repair removes nothing. Returns the removed count and total plus November's item total after the repair.",
+  undoMisfiledJan2027ItemInDec2026: "One-time data repair (2026-11-25): delete the December 2026 cash-out item that was meant for January 2027 — a December item is deleted only when a January 2027 item matches it exactly on description, amount, day, and note, the duplicate's own signature (the entry was saved twice: once into December by mistake, once into January correctly). December's own items never match a January item on all four fields, so they are untouched. Idempotent: a repeat call after the repair removes nothing. Returns the removed count and total plus December's item total after the repair.",
   updateSettings: "Update spending settings (opening reserve and reserve start month). Compare-and-swap (build v65): when the caller supplies `base` (both stored keys as loaded), the write is refused with { ok: false, conflict: true, reason } when either stored key no longer matches its base, and both stored values stay intact. Omitting `base` keeps the legacy unchecked write. Success returns { ok: true }. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
   upsertMonthlySummary: "Enter or update a month's direct cash-out total (supersedes that month's transactions). Compare-and-swap (build v65): when the caller supplies `base` (the stored month total as loaded, null when none was stored), the write is refused with { ok: false, conflict: true, reason } when the stored total differs from the base. Omitting `base` keeps the legacy unchecked write. Success returns { ok: true }. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
   deleteMonthlySummary: "Remove a month's entered cash-out total. Returns { ok: false, reason } when no total is recorded for that month. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
@@ -7041,6 +7114,13 @@ const ACTION_PURPOSES: Record<string, string> = {
   setYearInSpendingCollapsedAll: "Persist the Year in spending section's collapsed/expanded state. Epoch-checked (build v130, round-19 finding 10): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load. Omitting `baseEpoch` keeps the pre-v130 behaviour.",
   getExplainerState: "Read the explainer panel's expanded state.",
   setExplainerExpanded: "Persist the explainer panel's expanded state.",
+  getTickerStrip: "Market quotes for the ticker strip shown under the view switcher on every view: the strip's symbols with latest price, change and percent change vs the previous close, the quote time, a ~36-hour sparkline, and the current US market session computed in America/New_York. When the user has saved Alpaca keys in this Space (saveAlpacaKeys), prices come from Alpaca with those keys — the Overnight Watchlist's source and behaviour: session feed by Eastern time, overnight headline the live indicative quote midpoint (bid/ask carried on the quote) with a latest-trade fallback, day sessions the latest trade — and DIA prices as the SPDR Dow ETF; status \"invalid_keys\" means Alpaca rejected the saved pair and no prices are shown. Until keys are saved, prices come from the platform's managed finance feed (ctx.tool.finance_ticker), which carries no SPDR Dow ETF, so DIA returns null price fields rather than a fabricated figure. Read-only: nothing is written.",
+  getAlpacaSettings: "Returns whether Alpaca API keys are saved for the ticker strip, with the key ID masked to its last 4 characters. The secret key is never returned by any action.",
+  saveAlpacaKeys: "Saves the user's Alpaca API key ID and secret key server-side (one encrypted settings value) for the ticker strip. The pair is checked against Alpaca first: a rejected pair (401/403) is not saved; an unreachable Alpaca saves the pair with validated: false.",
+  clearAlpacaKeys: "Removes the saved Alpaca API keys from this Space; the ticker strip returns to the managed finance feed.",
+  addTickerSymbol: "Adds a ticker symbol to the strip's server-side list (max 30). Already-listed symbols are a no-op success.",
+  removeTickerSymbol: "Removes a ticker symbol from the strip's list; refused when it is the last symbol.",
+  reorderTickerSymbols: "Saves a new order for the strip's symbol list; the order must be a permutation of the current list.",
   getUiFoldState: "Read the generic fold state: the open/closed map for the Spending and Net Worth collapsible pieces not owned by a more specific store (per-month cash-out item lists, the import panels, the reserve settings fold, the Trend anchor note). Only folds left open are carried; an absent id is that fold's default (closed).",
   setUiFoldState: "Persist one generic fold's open/closed state (see getUiFoldState). Display-only; setting a fold closed removes its entry, since every fold in this store defaults to closed.",
   setYearlyKeepLightsOn: "Toggle a yearly/periodic expense's Keep-the-lights-on flag. Returns { ok: false, reason } when the id does not exist. Epoch-checked (build v121, round-18 F3): when the caller supplies `baseEpoch` (getDashboard's restoreEpoch as loaded), the write is refused with { ok: false, conflict: true, reason } when a backup restore has advanced the stored epoch since the load, even when the stored value still equals the base. Omitting `baseEpoch` keeps the pre-v121 behaviour.",
@@ -7883,6 +7963,80 @@ function parseImportBatchClaim(
 const IMPORT_BATCH_COLLISION_MESSAGE =
   "This import batch key was already used for a different set of rows, so nothing was imported. Start a fresh preview to import these rows as a new batch.";
 
+/* ---------------- Cash-out item submission key ----------------
+   addCashOutItem accepts the same OPTIONAL client-supplied key
+   idea as the import batch above, for the single-item "Add cash
+   out item" form. The form mints one key per distinct payload
+   and reuses it across retries of that payload, so a save whose
+   success response was lost in transit (the click reached the
+   server and the item landed; the answer never reached the
+   form, which sat open with no sign anything had happened) can
+   be retried without inserting a second copy. The completed
+   add is recorded as ONE settings row — key
+   "cash_out_item_add_v1:<clientKey>", value a small JSON record
+   { hash, id } holding only the SHA-256 of the item's fields
+   and the inserted row's id (no financial content). Settings
+   storage for the same reasons as the import claim: the row
+   lives in the same dataset as the item it guards in BOTH the
+   hosted and packaged stores, rides the encrypted
+   backup/restore path automatically, and is erased by
+   clearAllData together with the item rows.
+
+   Semantics: a repeat call with the same key and the SAME item
+   (same hash) is a no-op returning the original { id } — the
+   response-loss retry. The same key with a DIFFERENT item is
+   refused with a clear error and inserts nothing — a key never
+   silently stands for two different items. A new key with
+   identical fields inserts normally: the key guards retries,
+   not content, so two genuinely identical items stay addable.
+   Requests with no key behave exactly as before (no claim is
+   read or written). */
+const CASH_OUT_ITEM_KEY_PREFIX = "cash_out_item_add_v1:";
+
+type CashOutItemClaim = { hash: string; id: number };
+
+function cashOutItemHash(item: {
+  month: string;
+  day: number;
+  description: string;
+  amountCents: number;
+  note: string | null;
+  recurring?: boolean;
+}): string {
+  return sha256Hex(
+    JSON.stringify([
+      item.month,
+      item.day,
+      item.description,
+      item.amountCents,
+      item.note ?? null,
+      item.recurring ?? false,
+    ]),
+  );
+}
+
+function parseCashOutItemClaim(value: string): CashOutItemClaim | null {
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed == null || typeof parsed !== "object") return null;
+    const rec = parsed as Record<string, unknown>;
+    if (
+      typeof rec.hash !== "string" ||
+      typeof rec.id !== "number" ||
+      !Number.isInteger(rec.id) ||
+      rec.id <= 0
+    ) {
+      return null;
+    }
+    return { hash: rec.hash, id: rec.id };
+  } catch {
+    return null;
+  }
+}
+
+const CASH_OUT_ITEM_KEY_COLLISION_MESSAGE =
+  "That add was already recorded with different item details, so nothing was added. Check the month's items — if the item you meant is not there, add it again.";
+
 /* ---- Restore epoch (build v93, stored-data finding F5) ----
    The single stored restore generation: getNetWorth publishes it
    alongside the snapshots, the two snapshot CAS writers compare
@@ -8035,6 +8189,415 @@ export function shapeRothCompareResponse(
       };
     }),
   };
+}
+
+/* ---- Ticker strip (all views) ----
+   Market display under the view switcher. Two sources, chosen by
+   whether the user has saved Alpaca keys in this Space:
+
+   - Keys saved: prices come from Alpaca's market-data API with
+     the user's own paper-account key pair — the same source and
+     the same behaviour as the Overnight Watchlist Space (the
+     platform has no cross-Space action invocation, so the strip
+     cannot call the Watchlist; instead it replicates its logic
+     here: session-aware feed selection by Eastern time, overnight
+     headline = live indicative quote midpoint with a latest-trade
+     fallback, day sessions = latest trade, change vs the previous
+     daily close, sparklines merging IEX + overnight 15-minute
+     bars over ~36 hours). The keys are the user's to enter in the
+     strip's Settings dialog; they are never copied from the
+     Watchlist Space. DIA prices correctly here (the SPDR Dow ETF
+     is an ordinary Alpaca symbol).
+   - No keys: the platform's managed finance feed
+     (ctx.tool.finance_ticker), exactly as the strip worked before
+     keys existed — including its DIA gap (that feed carries no
+     SPDR Dow ETF, so DIA renders unavailable rather than as the
+     same-symbol crypto token).
+
+   The symbol list is this Space's own (default NVDA, META, TSLA,
+   QQQ, VOO, DIA), persisted server-side and editable from the
+   strip's Settings dialog once keys are saved. Display-only: no
+   engine, record, or save path outside these two settings values
+   is touched. */
+
+const DEFAULT_TICKER_SYMBOLS = ["NVDA", "META", "TSLA", "QQQ", "VOO", "DIA"];
+const TICKER_SYMBOL_MAX = 30;
+const ALPACA_BASE = "https://data.alpaca.markets";
+
+type TickerSessionName = "overnight" | "pre-market" | "regular" | "after-hours" | "closed";
+
+// The Watchlist's session logic, verbatim in behaviour: the
+// Eastern-time session selects the Alpaca feed (the dedicated
+// "overnight" feed 20:00–04:00 ET, IEX otherwise) and carries the
+// note the card shows (the 20:00–21:00 ET exchange pause, the
+// overnight indicative-quote explanation, the weekend note).
+function tickerSessionFor(now: Date): {
+  name: TickerSessionName;
+  label: string;
+  feed: string;
+  note: string | null;
+} {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "numeric",
+    hour12: false,
+    weekday: "short",
+  }).formatToParts(now);
+  let hour = 0;
+  let minute = 0;
+  let weekday = "";
+  for (const p of parts) {
+    if (p.type === "hour") hour = parseInt(p.value, 10) % 24;
+    if (p.type === "minute") minute = parseInt(p.value, 10);
+    if (p.type === "weekday") weekday = p.value;
+  }
+  const minutes = hour * 60 + minute;
+  if (weekday === "Sat" || weekday === "Sun") {
+    return {
+      name: "closed",
+      label: "Market closed",
+      feed: "iex",
+      note: "Weekend — showing last available prices.",
+    };
+  }
+  if (minutes >= 20 * 60 || minutes < 4 * 60) {
+    const isPauseHour = minutes >= 20 * 60 && minutes < 21 * 60;
+    return {
+      name: "overnight",
+      label: "Overnight session",
+      feed: "overnight",
+      note: isPauseHour
+        ? "Exchange pause 8–9pm ET — overnight prices may be stale until trading resumes."
+        : "Overnight: the headline price is the live indicative quote (bid/ask midpoint, real-time on the free plan). Trades and the chart are delayed 15 minutes. Thin volume — treat moves as sentiment.",
+    };
+  }
+  if (minutes < 9 * 60 + 30) {
+    return { name: "pre-market", label: "Pre-market", feed: "iex", note: null };
+  }
+  if (minutes < 16 * 60) {
+    return { name: "regular", label: "Regular hours", feed: "iex", note: null };
+  }
+  return { name: "after-hours", label: "After-hours", feed: "iex", note: null };
+}
+
+const tickerQuote = z.object({
+  symbol: z.string(),
+  price: z.number().nullable(),
+  prevClose: z.number().nullable(),
+  change: z.number().nullable(),
+  changePct: z.number().nullable(),
+  timestamp: z.string().nullable(),
+  // How the headline price was derived (Alpaca source only; the
+  // managed feed leaves it null): "quote" = indicative quote
+  // midpoint, "trade" = latest trade, "close" = a bar close.
+  source: z.enum(["trade", "quote", "close"]).nullable(),
+  bid: z.number().nullable(),
+  ask: z.number().nullable(),
+  sparkline: z.array(z.object({ t: z.string(), c: z.number() })),
+});
+
+type TickerQuote = z.infer<typeof tickerQuote>;
+
+const tickerStripResponse = z.object({
+  status: z.enum(["ok", "error", "invalid_keys"]),
+  message: z.string().nullable(),
+  // Which source priced this response: the user's Alpaca keys, or
+  // the managed-feed fallback used until keys are saved.
+  source: z.enum(["alpaca", "managed"]),
+  session: z.object({
+    name: z.enum(["overnight", "pre-market", "regular", "after-hours", "closed"]),
+    label: z.string(),
+    feed: z.string(),
+    note: z.string().nullable(),
+  }),
+  fetchedAt: z.string(),
+  quotes: z.array(tickerQuote),
+});
+
+type TickerStripResponse = z.infer<typeof tickerStripResponse>;
+
+function emptyTickerQuotes(symbols: string[]): TickerQuote[] {
+  return symbols.map((symbol) => ({
+    symbol,
+    price: null,
+    prevClose: null,
+    change: null,
+    changePct: null,
+    timestamp: null,
+    source: null,
+    bid: null,
+    ask: null,
+    sparkline: [] as { t: string; c: number }[],
+  }));
+}
+
+function normalizeTickerSymbol(raw: string): string {
+  return raw.toUpperCase().replace(/[^A-Z.\-]/g, "");
+}
+
+// The stored Alpaca key pair, or null when none is saved (or the
+// stored value cannot be read — a corrupt value reads as "no
+// keys", and saving fresh keys replaces it). Decryption happens
+// only here, server-side; the secret never leaves this module.
+async function readAlpacaKeys(
+  ctx: Ctx,
+  db: any,
+): Promise<{ keyId: string; secretKey: string } | null> {
+  const rows = await db.select().from(schema.settings);
+  const row = rows.find((r: any) => r.key === ALPACA_KEYS_SETTING);
+  if (!row) return null;
+  try {
+    const key = await getCryptoKey(ctx);
+    const plain = await decryptStr(key, row.value, settingContext(ALPACA_KEYS_SETTING));
+    const parsed: unknown = JSON.parse(plain);
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      typeof (parsed as { keyId?: unknown }).keyId === "string" &&
+      typeof (parsed as { secretKey?: unknown }).secretKey === "string" &&
+      (parsed as { keyId: string }).keyId !== "" &&
+      (parsed as { secretKey: string }).secretKey !== ""
+    ) {
+      return parsed as { keyId: string; secretKey: string };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// The strip's symbol list: the stored list when one is saved (and
+// parses to at least one valid symbol), else the default six.
+async function readTickerSymbols(ctx: Ctx, db: any): Promise<string[]> {
+  const rows = await db.select().from(schema.settings);
+  const row = rows.find((r: any) => r.key === TICKER_SYMBOLS_SETTING);
+  if (!row) return [...DEFAULT_TICKER_SYMBOLS];
+  try {
+    const key = await getCryptoKey(ctx);
+    const plain = await decryptStr(key, row.value, settingContext(TICKER_SYMBOLS_SETTING));
+    const parsed: unknown = JSON.parse(plain);
+    if (Array.isArray(parsed)) {
+      const symbols = parsed
+        .filter((s): s is string => typeof s === "string")
+        .map((s) => normalizeTickerSymbol(s))
+        .filter((s) => s !== "" && s.length <= 12);
+      const unique = [...new Set(symbols)].slice(0, TICKER_SYMBOL_MAX);
+      if (unique.length > 0) return unique;
+    }
+    return [...DEFAULT_TICKER_SYMBOLS];
+  } catch {
+    return [...DEFAULT_TICKER_SYMBOLS];
+  }
+}
+
+async function writeTickerSymbols(ctx: Ctx, db: any, symbols: string[]): Promise<void> {
+  const key = await getCryptoKey(ctx);
+  const value = await encryptStr(
+    key,
+    JSON.stringify(symbols),
+    settingContext(TICKER_SYMBOLS_SETTING),
+  );
+  await db
+    .insert(schema.settings)
+    .values({ key: TICKER_SYMBOLS_SETTING, value })
+    .onConflictDoUpdate({
+      target: schema.settings.key,
+      set: { value },
+    });
+}
+
+async function alpacaFetch(
+  path: string,
+  keyId: string,
+  secretKey: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  return fetch(`${ALPACA_BASE}${path}`, {
+    headers: {
+      "APCA-API-KEY-ID": keyId,
+      "APCA-API-SECRET-KEY": secretKey,
+      accept: "application/json",
+    },
+    signal,
+  });
+}
+
+interface AlpacaBar {
+  t: string;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+interface AlpacaSnapshot {
+  latestTrade?: { p: number; t: string } | null;
+  latestQuote?: { bp: number; ap: number; t: string } | null;
+  dailyBar?: AlpacaBar | null;
+  prevDailyBar?: AlpacaBar | null;
+  minuteBar?: AlpacaBar | null;
+}
+
+// The Alpaca pricing path — the Overnight Watchlist's getQuotes
+// behaviour replicated for this Space's own keys and symbol list:
+// one multi-symbol snapshot call on the session's feed, 15-minute
+// bars over ~36 hours (IEX and overnight merged when the night
+// matters), the overnight headline from the live indicative quote
+// while that quote is fresh (≤5 minutes), else the latest trade,
+// else a quote of any age, else the most recent close available.
+async function fetchAlpacaTickerQuotes(args: {
+  keys: { keyId: string; secretKey: string };
+  symbols: string[];
+  session: ReturnType<typeof tickerSessionFor>;
+  now: Date;
+}): Promise<{ status: "ok" | "error" | "invalid_keys"; message: string | null; quotes: TickerQuote[] }> {
+  const { keys, symbols, session, now } = args;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const snapPath = `/v2/stocks/snapshots?symbols=${encodeURIComponent(symbols.join(","))}&feed=${encodeURIComponent(session.feed)}`;
+    const snapRes = await alpacaFetch(snapPath, keys.keyId, keys.secretKey, controller.signal);
+    if (snapRes.status === 401 || snapRes.status === 403) {
+      return {
+        status: "invalid_keys",
+        message:
+          "Alpaca rejected your keys. Open the strip's Settings and re-check the key ID and secret.",
+        quotes: emptyTickerQuotes(symbols),
+      };
+    }
+    if (!snapRes.ok) {
+      return {
+        status: "error",
+        message: `Alpaca returned an error (${snapRes.status}). Try refresh in a moment.`,
+        quotes: emptyTickerQuotes(symbols),
+      };
+    }
+    // The multi-symbol snapshots endpoint returns a flat map keyed
+    // by symbol, NOT wrapped in a "snapshots" key. Accept either
+    // shape so a wrapper never zeroes prices.
+    const snapJson = (await snapRes.json()) as Record<string, unknown>;
+    const wrapped = snapJson.snapshots;
+    const snapshots = (
+      wrapped && typeof wrapped === "object" ? wrapped : snapJson
+    ) as Record<string, AlpacaSnapshot>;
+
+    const startIso = new Date(now.getTime() - 36 * 60 * 60 * 1000).toISOString();
+    const endIso = now.toISOString();
+    async function fetchBars(feed: string): Promise<Record<string, AlpacaBar[]>> {
+      try {
+        const path = `/v2/stocks/bars?symbols=${encodeURIComponent(symbols.join(","))}&timeframe=15Min&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&feed=${encodeURIComponent(feed)}&limit=10000&sort=asc`;
+        const res = await alpacaFetch(path, keys.keyId, keys.secretKey, controller.signal);
+        if (!res.ok) return {};
+        const j = (await res.json()) as { bars?: Record<string, AlpacaBar[]> };
+        return j.bars ?? {};
+      } catch {
+        return {};
+      }
+    }
+
+    let barsBySymbol: Record<string, AlpacaBar[]> = {};
+    if (session.feed === "overnight") {
+      const [overnightBars, iexBars] = await Promise.all([fetchBars("overnight"), fetchBars("iex")]);
+      for (const sym of symbols) {
+        const merged = new Map<string, AlpacaBar>();
+        for (const b of iexBars[sym] ?? []) merged.set(b.t, b);
+        for (const b of overnightBars[sym] ?? []) merged.set(b.t, b);
+        barsBySymbol[sym] = [...merged.values()].sort((a, b) => a.t.localeCompare(b.t));
+      }
+    } else {
+      barsBySymbol = await fetchBars(session.feed);
+      if (session.name === "pre-market" || session.name === "regular") {
+        const overnightBars = await fetchBars("overnight");
+        for (const sym of symbols) {
+          const merged = new Map<string, AlpacaBar>();
+          for (const b of overnightBars[sym] ?? []) merged.set(b.t, b);
+          for (const b of barsBySymbol[sym] ?? []) merged.set(b.t, b);
+          barsBySymbol[sym] = [...merged.values()].sort((a, b) => a.t.localeCompare(b.t));
+        }
+      }
+    }
+
+    const quotes = symbols.map((symbol) => {
+      const snap = snapshots[symbol];
+      let price: number | null = null;
+      let timestamp: string | null = null;
+      let source: "trade" | "quote" | "close" | null = null;
+
+      const bars = barsBySymbol[symbol] ?? [];
+      let spark = bars.map((b) => ({ t: b.t, c: b.c }));
+      if (spark.length > 140) {
+        const step = Math.ceil(spark.length / 140);
+        spark = spark.filter((_, i) => i % step === 0 || i === spark.length - 1);
+      }
+      const lastBar = bars.length ? bars[bars.length - 1] : undefined;
+
+      const lq = snap?.latestQuote;
+      const bid = lq && typeof lq.bp === "number" && lq.bp > 0 ? lq.bp : null;
+      const ask = lq && typeof lq.ap === "number" && lq.ap > 0 ? lq.ap : null;
+      const quoteMid = bid !== null && ask !== null ? (bid + ask) / 2 : bid ?? ask;
+      const quoteTs = lq && typeof lq.t === "string" ? lq.t : null;
+      const quoteAgeMs = quoteTs ? now.getTime() - new Date(quoteTs).getTime() : Number.POSITIVE_INFINITY;
+      const QUOTE_FRESH_MS = 5 * 60 * 1000;
+      const quoteUsable =
+        quoteMid !== null && quoteTs !== null && Number.isFinite(quoteAgeMs) && quoteAgeMs <= QUOTE_FRESH_MS;
+      const lt = snap?.latestTrade;
+      const tradeUsable = !!lt && typeof lt.p === "number" && lt.p > 0;
+
+      if (session.name === "overnight" && quoteUsable) {
+        price = quoteMid;
+        timestamp = quoteTs;
+        source = "quote";
+      } else if (tradeUsable) {
+        price = lt.p;
+        timestamp = lt.t;
+        source = "trade";
+      } else if (quoteMid !== null && quoteTs !== null) {
+        price = quoteMid;
+        timestamp = quoteTs;
+        source = "quote";
+      } else if (snap?.dailyBar && typeof snap.dailyBar.c === "number") {
+        price = snap.dailyBar.c;
+        timestamp = snap.dailyBar.t;
+        source = "close";
+      } else if (snap?.minuteBar && typeof snap.minuteBar.c === "number") {
+        price = snap.minuteBar.c;
+        timestamp = snap.minuteBar.t;
+        source = "close";
+      } else if (snap?.prevDailyBar && typeof snap.prevDailyBar.c === "number") {
+        price = snap.prevDailyBar.c;
+        timestamp = snap.prevDailyBar.t;
+        source = "close";
+      } else if (lastBar && typeof lastBar.c === "number" && lastBar.c > 0) {
+        price = lastBar.c;
+        timestamp = lastBar.t;
+        source = "close";
+      }
+
+      const prevClose =
+        snap?.prevDailyBar && typeof snap.prevDailyBar.c === "number" && snap.prevDailyBar.c > 0
+          ? snap.prevDailyBar.c
+          : null;
+      const change = price !== null && prevClose !== null ? price - prevClose : null;
+      const changePct =
+        change !== null && prevClose !== null && prevClose !== 0 ? (change / prevClose) * 100 : null;
+
+      return { symbol, price, prevClose, change, changePct, timestamp, source, bid, ask, sparkline: spark };
+    });
+
+    return { status: "ok", message: null, quotes };
+  } catch (err) {
+    const isAbort = err instanceof Error && err.name === "AbortError";
+    return {
+      status: "error",
+      message: isAbort
+        ? "Alpaca took too long to respond. Try refresh."
+        : "Couldn't reach Alpaca. Check your connection and try refresh.",
+      quotes: emptyTickerQuotes(symbols),
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export const Actions = {
@@ -8267,6 +8830,16 @@ export const Actions = {
           month: z.string(),
           smoothedCents: z.number(),
           cashOutCents: z.number(),
+          // The month's source figures (build v502), published so
+          // the chart can stack an entered-ahead month's bars by
+          // source the same way it stacks a trailing/history
+          // month's: the monthly bills in effect, the yearly &
+          // periodic set-aside, and the settlement-basis yearly
+          // paid out (the history rows' yearlyLumpsCents under
+          // this name, matching getYearView's field).
+          monthlyBillsCents: z.number(),
+          yearlyAccrualCents: z.number(),
+          yearlyPaidOutCents: z.number(),
           // The month's one-off total (explanation only — already
           // inside cashOutCents), published so the chart can split
           // an entered-ahead month's Cash out bar the same way it
@@ -8352,6 +8925,7 @@ export const Actions = {
           amountCents: z.number(),
           day: z.number(),
           month: z.string(),
+          recurring: z.boolean(),
         }),
       ),
       // Data-integrity warning lines for this load (bill version
@@ -8494,6 +9068,8 @@ export const Actions = {
           cashOutCents: e.cashOut,
           smoothedCents: e.smoothed,
           yearlyLumpsCents: e.lumps,
+          monthlyBillsCents: monthlyTotalForMonth(m),
+          yearlyAccrualCents: accrualForMonth(m),
           oneOffTotalCents: ooTotal,
           keepLightsOnCents: keepLightsOnForMonth(m),
           hasOneOff: ooTotal !== 0,
@@ -8572,6 +9148,10 @@ export const Actions = {
           cashOutCents: e.cashOut,
           smoothedCents: beforeStart ? 0 : e.smoothed,
           yearlyLumpsCents: e.lumps,
+          // Same beforeStart zeroing as smoothed/keep-lights-on:
+          // the source figures only apply once there is data.
+          monthlyBillsCents: beforeStart ? 0 : monthlyTotalForMonth(m),
+          yearlyAccrualCents: beforeStart ? 0 : accrualForMonth(m),
           oneOffTotalCents: ooTotal,
           keepLightsOnCents: beforeStart ? 0 : keepLightsOnForMonth(m),
           hasOneOff: ooTotal !== 0,
@@ -8599,6 +9179,9 @@ export const Actions = {
             month: m,
             smoothedCents: e.smoothed,
             cashOutCents: e.cashOut,
+            monthlyBillsCents: monthlyTotalForMonth(m),
+            yearlyAccrualCents: accrualForMonth(m),
+            yearlyPaidOutCents: e.lumps,
             oneOffTotalCents: ooTotal,
             keepLightsOnCents: keepLightsOnForMonth(m),
             hasOneOff: ooTotal !== 0,
@@ -8699,6 +9282,7 @@ export const Actions = {
         amountCents: number;
         day: number;
         month: string;
+        recurring: boolean;
       }[] = [];
       {
         const seen = new Set<string>();
@@ -8711,6 +9295,7 @@ export const Actions = {
             amountCents: it.amountCents,
             day: it.day,
             month: it.month,
+            recurring: it.recurring,
           });
         }
       }
@@ -8890,6 +9475,7 @@ export const Actions = {
             amountCents: it.amountCents,
             note: it.note ?? null,
             day: it.day,
+            recurring: it.recurring,
           })),
         cashOutItemsTotalCents: itemsByMonth.get(month)?.total ?? 0,
         cashOutItemsCount: itemsByMonth.get(month)?.count ?? 0,
@@ -8919,6 +9505,7 @@ export const Actions = {
                   amountCents: it.amountCents,
                   note: it.note ?? null,
                   day: it.day,
+                  recurring: it.recurring,
                 })),
             };
           }),
@@ -9024,6 +9611,12 @@ export const Actions = {
           everythingElseCents: z.number(),
           keepLightsOnCents: z.number(),
           yearlyPaidOutCents: z.number(),
+          // The month's yearly & periodic set-aside (build v502),
+          // published so the Year chart can stack the True cost
+          // bar by source: True cost = totalMonthlyCents +
+          // yearlyAccrualCents + everythingElseCents, the same
+          // residual the Cash out bar decomposes into.
+          yearlyAccrualCents: z.number(),
           oneOffsTotalCents: z.number(),
           oneOffsCount: z.number(),
         }),
@@ -9094,7 +9687,7 @@ export const Actions = {
       const figuresForMonth = (m: string, hasData: boolean) => {
         const oo = oneOffsByMonth.get(m) ?? { total: 0, count: 0 };
         if (!hasData) {
-          return { trueCostCents: 0, cashOutCents: 0, totalMonthlyCents: 0, everythingElseCents: 0, keepLightsOnCents: 0, yearlyPaidOutCents: 0, oneOffsTotalCents: oo.total, oneOffsCount: oo.count };
+          return { trueCostCents: 0, cashOutCents: 0, totalMonthlyCents: 0, everythingElseCents: 0, keepLightsOnCents: 0, yearlyPaidOutCents: 0, yearlyAccrualCents: 0, oneOffsTotalCents: oo.total, oneOffsCount: oo.count };
         }
         const e = eff(m);
         const mt = monthlyTotalForMonth(m);
@@ -9106,6 +9699,7 @@ export const Actions = {
           everythingElseCents: e.cashOut - mt - paid,
           keepLightsOnCents: keepLightsOnForMonth(m),
           yearlyPaidOutCents: paid,
+          yearlyAccrualCents: core.accrualForMonth(m),
           oneOffsTotalCents: oo.total,
           oneOffsCount: oo.count,
         };
@@ -10899,12 +11493,77 @@ export const Actions = {
   addCashOutItem: defineAction({
     description: "Add an itemized cash-out line to a month.",
     privileged: [privileged.ensureEncryptionKey],
-    request: cashOutItemInput,
-    response: z.object({ id: z.number() }),
+    request: cashOutItemAddInput,
+    response: z.object({
+      id: z.number(),
+      // How many "Repeats every month" items this add also
+      // copied into the month (0 unless this was the month's
+      // first item and recurring items were waiting to copy in).
+      autoAdded: z.number().int().nonnegative(),
+    }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const key = await getCryptoKey(ctx);
       await ensureKeyCheck(ctx, db, key);
+      // Submission-key duplicate guard (see the cash-out item
+      // submission key note above the Actions map): with a key,
+      // look for the recorded claim BEFORE writing. A claim
+      // whose item hash matches is a completed add being
+      // retried after its success response was lost — return
+      // the original id and insert NOTHING. A claim with a
+      // different hash (or an unreadable claim record) is the
+      // key reused for a different item — refuse and insert
+      // nothing.
+      const clientKey = args.clientKey;
+      const itemHash = clientKey !== undefined ? cashOutItemHash(args) : null;
+      if (clientKey !== undefined && itemHash !== null) {
+        const claimRow = (await db.select().from(schema.settings)).find(
+          (r: { key: string }) => r.key === CASH_OUT_ITEM_KEY_PREFIX + clientKey,
+        );
+        if (claimRow) {
+          const claim = parseCashOutItemClaim(claimRow.value);
+          if (!claim || claim.hash !== itemHash) {
+            throw new Error(CASH_OUT_ITEM_KEY_COLLISION_MESSAGE);
+          }
+          return { id: claim.id, autoAdded: 0 };
+        }
+      }
+      // "Repeats every month" auto-add: when this add is the
+      // FIRST item in its month (the month has no items yet),
+      // every active recurring item copies in alongside it.
+      // Active is decided per description by the most recent
+      // earlier item with that exact name (latest month, then
+      // latest entry): flagged → copy its amount, note, and day
+      // (clamped to the new month's real length); unflagged →
+      // that name stopped recurring and nothing copies. The
+      // item being added is its own name's instance for this
+      // month, so a template with the same description is
+      // skipped — never a duplicate. Copies are themselves
+      // flagged recurring, so the chain continues month to
+      // month; editing a later copy's amount (or unchecking
+      // it) is what future months then follow. The plan is
+      // computed from the pre-insert state, before any write.
+      const { cashOutItems: priorItems } = await loadAll(ctx);
+      const recurringCopies: CashOutItemRow[] = [];
+      if (
+        !args.skipRecurringCopy &&
+        !priorItems.some((it) => it.month === args.month)
+      ) {
+        const latestByDesc = new Map<string, CashOutItemRow>();
+        const earlier = priorItems
+          .filter((it) => it.month < args.month)
+          .sort((a, b) =>
+            a.month === b.month ? a.id - b.id : a.month < b.month ? -1 : 1,
+          );
+        for (const it of earlier) latestByDesc.set(it.description, it);
+        const [ty = 1970, tm = 1] = args.month.split("-").map(Number);
+        const targetDays = new Date(ty, tm, 0).getDate();
+        for (const tpl of latestByDesc.values()) {
+          if (!tpl.recurring) continue;
+          if (tpl.description === args.description) continue;
+          recurringCopies.push({ ...tpl, day: Math.min(tpl.day, targetDays) });
+        }
+      }
       const [row] = await db
         .insert(schema.monthlyCashOutItems)
         .values({
@@ -10913,11 +11572,63 @@ export const Actions = {
           amountCents: await encryptNum(key, args.amountCents, "monthly_cash_out_items.amount_cents"),
           note: await encryptNullable(key, args.note, "monthly_cash_out_items.note"),
           day: args.day,
+          recurring: args.recurring ? 1 : 0,
         })
         .returning({ id: schema.monthlyCashOutItems.id });
       if (!row) throw new Error("insert failed");
+      if (clientKey !== undefined && itemHash !== null) {
+        // Record the claim for the item just inserted. If the
+        // claim write fails, remove the item again before the
+        // error propagates, so an item and its claim never
+        // drift apart — a failed add leaves nothing behind and
+        // the same key may retry cleanly. If a claim for this
+        // key now exists, a concurrent dispatch of the same
+        // submission completed first: same item → report its
+        // success; different item (or an unreadable claim) →
+        // the collision refusal.
+        try {
+          await db.insert(schema.settings).values({
+            key: CASH_OUT_ITEM_KEY_PREFIX + clientKey,
+            value: JSON.stringify({ hash: itemHash, id: row.id }),
+          });
+        } catch (err) {
+          await db
+            .delete(schema.monthlyCashOutItems)
+            .where(eq(schema.monthlyCashOutItems.id, row.id));
+          const claimRow = (await db.select().from(schema.settings)).find(
+            (r: { key: string }) =>
+              r.key === CASH_OUT_ITEM_KEY_PREFIX + clientKey,
+          );
+          if (claimRow) {
+            const claim = parseCashOutItemClaim(claimRow.value);
+            if (claim && claim.hash === itemHash) {
+              ctx.invalidateQueries();
+              return { id: claim.id, autoAdded: 0 };
+            }
+            throw new Error(CASH_OUT_ITEM_KEY_COLLISION_MESSAGE);
+          }
+          throw err;
+        }
+      }
+      // The recurring copies land only after the item (and its
+      // submission claim, when one was supplied) is safely
+      // stored, so a refused or failed add never leaves copies
+      // behind. Each copy keeps the template's description,
+      // amount, and note, with the day already clamped above.
+      let autoAdded = 0;
+      for (const tpl of recurringCopies) {
+        await db.insert(schema.monthlyCashOutItems).values({
+          month: args.month,
+          description: await encryptStr(key, tpl.description, "monthly_cash_out_items.description"),
+          amountCents: await encryptNum(key, tpl.amountCents, "monthly_cash_out_items.amount_cents"),
+          note: await encryptNullable(key, tpl.note, "monthly_cash_out_items.note"),
+          day: tpl.day,
+          recurring: 1,
+        });
+        autoAdded++;
+      }
       ctx.invalidateQueries();
-      return { id: row.id };
+      return { id: row.id, autoAdded };
     },
   }),
 
@@ -10972,6 +11683,7 @@ export const Actions = {
           amountCents: await decryptNum(key, raw.amountCents as unknown, "monthly_cash_out_items.amount_cents"),
           note: await decryptNullable(key, raw.note, "monthly_cash_out_items.note"),
           day: raw.day,
+          recurring: raw.recurring === 1,
         };
         const mismatch = casFieldMismatch(stored, base, [
           "month",
@@ -10979,6 +11691,7 @@ export const Actions = {
           "amountCents",
           "note",
           "day",
+          "recurring",
         ]);
         if (mismatch) {
           return {
@@ -10997,6 +11710,7 @@ export const Actions = {
           amountCents: await encryptNum(key, fields.amountCents, "monthly_cash_out_items.amount_cents"),
           note: await encryptNullable(key, fields.note, "monthly_cash_out_items.note"),
           day: fields.day,
+          recurring: fields.recurring ? 1 : 0,
         })
         .where(
           guardRaw
@@ -11009,6 +11723,7 @@ export const Actions = {
                   ? isNull(schema.monthlyCashOutItems.note)
                   : eq(schema.monthlyCashOutItems.note, guardRaw.note),
                 eq(schema.monthlyCashOutItems.day, guardRaw.day),
+                eq(schema.monthlyCashOutItems.recurring, guardRaw.recurring),
               )
             : eq(schema.monthlyCashOutItems.id, args.id),
         )
@@ -11143,6 +11858,10 @@ export const Actions = {
           amountCents: await encryptNum(key, candidate.amountCents, "monthly_cash_out_items.amount_cents"),
           note: await encryptNullable(key, candidate.note, "monthly_cash_out_items.note"),
           day,
+          // A copied item keeps its "Repeats every month" flag,
+          // so a copied recurring item keeps recurring from the
+          // target month onward.
+          recurring: it.recurring ? 1 : 0,
         });
         present.add(keyOf(candidate));
         copied++;
@@ -11227,6 +11946,73 @@ export const Actions = {
         removed,
         removedTotalCents,
         novemberTotalCents,
+      };
+    },
+  }),
+
+  undoMisfiledJan2027ItemInDec2026: defineAction({
+    description: "One-time repair: delete the December 2026 cash-out item that was meant for January 2027.",
+    privileged: [privileged.ensureEncryptionKey],
+    // One-time data repair (2026-11-25, user-reported): an entry
+    // meant for January 2027 was saved into December 2026 by
+    // mistake — the Itemize form had opened on the month on
+    // screen (December) and its date was never moved — and the
+    // user then saved the same entry again, correctly, into
+    // January 2027, leaving the two months holding the identical
+    // line. A December item counts as the misfiled duplicate
+    // only when a January 2027 item matches it exactly on
+    // description, amount, day, and note — the duplicate's own
+    // signature. December's own items never match a January item
+    // on all four fields (its other same-name line differs in
+    // amount), so they are untouched. Matching runs on the
+    // decrypted rows from loadAll, like every other content
+    // match in this layer. Idempotent: once the duplicate is
+    // gone, a repeat call removes nothing.
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      reason: z.string(),
+      removed: z.number().int().nonnegative(),
+      removedTotalCents: z.number().int().nonnegative(),
+      decemberTotalCents: z.number().int().nonnegative(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const { cashOutItems } = await loadAll(ctx);
+      const keyOf = (it: { description: string; amountCents: number; day: number; note: string | null }) =>
+        [it.description, String(it.amountCents), String(it.day), it.note ?? ""].join("\u001f");
+      const januaryKeys = new Set(
+        cashOutItems.filter((it) => it.month === "2027-01").map((it) => keyOf(it)),
+      );
+      const stray = cashOutItems.filter(
+        (it) => it.month === "2026-12" && januaryKeys.has(keyOf(it)),
+      );
+      let removed = 0;
+      let removedTotalCents = 0;
+      for (const it of stray) {
+        const deleted = await db
+          .delete(schema.monthlyCashOutItems)
+          .where(eq(schema.monthlyCashOutItems.id, it.id))
+          .returning({ id: schema.monthlyCashOutItems.id });
+        if (deleted.length > 0) {
+          removed++;
+          removedTotalCents += it.amountCents;
+        }
+      }
+      const strayIds = new Set(stray.map((it) => it.id));
+      const decemberTotalCents = cashOutItems
+        .filter((it) => it.month === "2026-12" && !strayIds.has(it.id))
+        .reduce((sum, it) => sum + it.amountCents, 0);
+      if (removed > 0) ctx.invalidateQueries();
+      return {
+        ok: true,
+        reason:
+          removed > 0
+            ? `Removed ${removed} misfiled duplicate item${removed === 1 ? "" : "s"} from December 2026; December's own items now total ${decemberTotalCents} cents.`
+            : "No misfiled duplicate found in December 2026 — nothing to remove.",
+        removed,
+        removedTotalCents,
+        decemberTotalCents,
       };
     },
   }),
@@ -11967,6 +12753,432 @@ export const Actions = {
   // open carry an entry. The parse/set logic lives in
   // uiFoldCore.ts, where the accuracy fixtures pin it. No
   // amount, version, or total is ever touched by these actions.
+  getTickerStrip: defineAction({
+    description: "Quotes for the ticker strip under the view switcher: the strip's symbols with price, change vs previous close, quote time, ~36-hour sparkline, and the current ET market session. When the user has saved Alpaca keys in this Space, prices come from Alpaca with those keys (the Overnight Watchlist's source and behaviour, DIA included; status \"invalid_keys\" when Alpaca rejects the pair); until then they come from the platform's managed finance feed, whose DIA gap renders that symbol unavailable.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({}),
+    response: tickerStripResponse,
+    async handler(ctx): Promise<TickerStripResponse> {
+      const now = new Date();
+      const session = tickerSessionFor(now);
+      const fetchedAt = now.toISOString();
+      const db = ctx.db<typeof schema>();
+      const symbols = await readTickerSymbols(ctx, db);
+      const keys = await readAlpacaKeys(ctx, db);
+      if (keys) {
+        const res = await fetchAlpacaTickerQuotes({ keys, symbols, session, now });
+        return {
+          status: res.status,
+          message: res.message,
+          source: "alpaca",
+          session,
+          fetchedAt,
+          quotes: res.quotes,
+        };
+      }
+      const emptyQuotes = emptyTickerQuotes(symbols);
+      // The managed feed is not Alpaca, so the session note is
+      // reworded for it: no free-plan indicative-quote claims.
+      const managedSession = {
+        ...session,
+        note:
+          session.name === "overnight"
+            ? "Overnight prices from the built-in feed update in ~30-minute steps. Add your Alpaca keys in the strip's Settings for the live indicative quote."
+            : session.name === "closed"
+              ? "Weekend — showing last available prices."
+              : null,
+      };
+      try {
+        const since = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000)
+          .toISOString()
+          .slice(0, 10);
+        type FinanceInstrument = {
+          name?: string | null;
+          summary?: string | null;
+          currency?: string | null;
+          price?: number | null;
+          change?: number | null;
+          change_percent?: number | null;
+          as_of?: string | null;
+          history?: {
+            points?: { date?: string | null; close?: number | null }[];
+          } | null;
+        };
+        // Plausibility guard: the single-ticker resolver can pick a
+        // same-symbol namesake — for DIA its only instrument is a
+        // Binance crypto token at ~$0.10 (verified live 2026-12-10:
+        // both finance_ticker and the multi-match finance search
+        // return just that token; the SPDR Dow Jones ETF is not in
+        // this feed at all). An instrument counts only when it is
+        // USD-quoted and its name/summary names the expected issuer
+        // or fund; otherwise the multi-match finance search gets a
+        // chance to supply the right instrument, and failing that
+        // the symbol renders as unavailable rather than as the
+        // wrong asset — DIA does exactly that today.
+        const EXPECTED_NAME: Record<string, string[]> = {
+          NVDA: ["nvidia"],
+          META: ["meta"],
+          TSLA: ["tesla"],
+          QQQ: ["qqq", "invesco"],
+          VOO: ["vanguard", "s&p 500"],
+          DIA: ["spdr", "dow jones"],
+        };
+        const plausible = (
+          inst: FinanceInstrument,
+          symbol: string,
+        ): boolean => {
+          if (
+            typeof inst.currency === "string" &&
+            inst.currency !== "" &&
+            inst.currency.toUpperCase() !== "USD"
+          ) {
+            return false;
+          }
+          const hay = `${inst.name ?? ""} ${inst.summary ?? ""}`.toLowerCase();
+          if (hay.trim() === "") return true;
+          const fragments = EXPECTED_NAME[symbol] ?? [symbol.toLowerCase()];
+          return fragments.some((f) => hay.includes(f));
+        };
+        const results = await Promise.all(
+          symbols.map(async (symbol) => {
+            let inst: FinanceInstrument | null = null;
+            try {
+              const res = (await ctx.tool.finance_ticker(symbol, {
+                interval: "30m",
+                since,
+              })) as unknown as {
+                content?: { instrument?: FinanceInstrument | null } | null;
+              };
+              inst = res.content?.instrument ?? null;
+            } catch {
+              inst = null;
+            }
+            if (inst && !plausible(inst, symbol)) inst = null;
+            if (!inst) {
+              // Fallback by fund/company name, not the bare symbol:
+              // a bare "DIA" search ranks the crypto token first,
+              // while the name query surfaces the SPDR ETF itself.
+              const NAME_QUERY: Record<string, string> = {
+                NVDA: "NVIDIA stock",
+                META: "Meta Platforms stock",
+                TSLA: "Tesla stock",
+                QQQ: "Invesco QQQ ETF",
+                VOO: "Vanguard S&P 500 ETF VOO",
+                DIA: "SPDR Dow Jones Industrial Average ETF DIA",
+              };
+              try {
+                let candidates: FinanceInstrument[] = [];
+                for (const q of [NAME_QUERY[symbol] ?? symbol, symbol]) {
+                  const res = (await ctx.tool.finance(q, {
+                    interval: "30m",
+                    since,
+                  })) as unknown as {
+                    content?: {
+                      instruments?: FinanceInstrument[] | null;
+                    } | null;
+                  };
+                  const got = res.content?.instruments ?? [];
+                  if (got.length > 0) {
+                    candidates = got;
+                    break;
+                  }
+                }
+                // Loose fallback, used only when no candidate passes
+                // the strict name check: USD-quoted, nothing in the
+                // name/summary marks it as the crypto namesake, and
+                // priced like a share rather than a fraction of a
+                // cent — the DIA token fails all three tests, the
+                // SPDR ETF passes them.
+                const loose = (c: FinanceInstrument): boolean => {
+                  if (
+                    typeof c.currency === "string" &&
+                    c.currency !== "" &&
+                    c.currency.toUpperCase() !== "USD"
+                  ) {
+                    return false;
+                  }
+                  const hay =
+                    `${c.name ?? ""} ${c.summary ?? ""}`.toLowerCase();
+                  if (
+                    hay.includes("crypto") ||
+                    hay.includes("binance") ||
+                    hay.includes("usdt")
+                  ) {
+                    return false;
+                  }
+                  return (
+                    typeof c.price === "number" &&
+                    Number.isFinite(c.price) &&
+                    c.price > 1
+                  );
+                };
+                inst =
+                  candidates.find((c) => plausible(c, symbol)) ??
+                  candidates.find(loose) ??
+                  null;
+              } catch {
+                inst = null;
+              }
+            }
+            return inst;
+          }),
+        );
+        const cutoffMs = now.getTime() - 40 * 60 * 60 * 1000;
+        const quotes = symbols.map((symbol, i) => {
+          const inst = results[i] ?? null;
+          if (!inst) {
+            return {
+              symbol,
+              price: null,
+              prevClose: null,
+              change: null,
+              changePct: null,
+              timestamp: null,
+              source: null,
+              bid: null,
+              ask: null,
+              sparkline: [] as { t: string; c: number }[],
+            };
+          }
+          const price =
+            typeof inst.price === "number" && Number.isFinite(inst.price)
+              ? inst.price
+              : null;
+          const change =
+            typeof inst.change === "number" && Number.isFinite(inst.change)
+              ? inst.change
+              : null;
+          const changePct =
+            typeof inst.change_percent === "number" &&
+            Number.isFinite(inst.change_percent)
+              ? inst.change_percent
+              : null;
+          const prevClose =
+            price !== null && change !== null ? price - change : null;
+          const allPoints = (inst.history?.points ?? [])
+            .filter(
+              (p): p is { date: string; close: number } =>
+                typeof p.date === "string" &&
+                typeof p.close === "number" &&
+                Number.isFinite(p.close),
+            )
+            .map((p) => ({ t: p.date, c: p.close }));
+          const windowed = allPoints.filter((p) => {
+            const ms = Date.parse(p.t);
+            return Number.isFinite(ms) && ms >= cutoffMs;
+          });
+          const sparkline = (windowed.length >= 2 ? windowed : allPoints).slice(-120);
+          return {
+            symbol,
+            price,
+            prevClose,
+            change,
+            changePct,
+            timestamp: typeof inst.as_of === "string" ? inst.as_of : null,
+            source: null,
+            bid: null,
+            ask: null,
+            sparkline,
+          };
+        });
+        const anyPrice = quotes.some((q) => q.price !== null);
+        return {
+          status: anyPrice ? "ok" : "error",
+          message: anyPrice
+            ? null
+            : "No prices came back from the market data feed. Try again in a moment.",
+          source: "managed",
+          session: managedSession,
+          fetchedAt,
+          quotes,
+        };
+      } catch {
+        return {
+          status: "error",
+          message: "Couldn't reach the market data feed. Try again in a moment.",
+          source: "managed",
+          session: managedSession,
+          fetchedAt,
+          quotes: emptyQuotes,
+        };
+      }
+    },
+  }),
+
+  // ---- Ticker strip: Alpaca keys + symbol list ----
+  // The keys are the user's own Alpaca paper-account pair, entered
+  // in the strip's Settings dialog. They are stored as one
+  // encrypted settings value; the secret is never returned by any
+  // action (getAlpacaSettings returns only whether a pair is saved
+  // and the key ID's last 4) and never logged.
+
+  getAlpacaSettings: defineAction({
+    description: "Returns whether Alpaca API keys are saved for the ticker strip, with the key ID masked to its last 4 characters. The secret key is never returned.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({}),
+    response: z.object({
+      hasKeys: z.boolean(),
+      maskedKeyId: z.string().nullable(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const keys = await readAlpacaKeys(ctx, db);
+      if (!keys) return { hasKeys: false, maskedKeyId: null };
+      return { hasKeys: true, maskedKeyId: `••••${keys.keyId.slice(-4)}` };
+    },
+  }),
+
+  saveAlpacaKeys: defineAction({
+    description: "Saves the user's Alpaca API key ID and secret key server-side (encrypted at rest) for the ticker strip. The pair is checked against Alpaca before it is stored: a pair Alpaca rejects (401/403) is NOT saved and the result says so; when Alpaca cannot be reached to check, the pair is saved with validated: false and the strip's next fetch reports any rejection.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({
+      keyId: z.string().trim().min(1).max(200),
+      secretKey: z.string().trim().min(1).max(300),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      validated: z.boolean(),
+      maskedKeyId: z.string().nullable(),
+      reason: z.string().nullable(),
+    }),
+    async handler(
+      ctx,
+      args,
+    ): Promise<{ ok: boolean; validated: boolean; maskedKeyId: string | null; reason: string | null }> {
+      const maskedKeyId = `••••${args.keyId.slice(-4)}`;
+      // Validate before storing: one snapshot call for a liquid
+      // symbol. 401/403 is a definitive rejection — nothing is
+      // saved. Any other failure (network, timeout, 5xx) cannot
+      // prove the pair wrong, so the pair is saved unvalidated and
+      // getTickerStrip's own invalid_keys state stays the backstop.
+      let validated = false;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await alpacaFetch(
+          "/v2/stocks/snapshots?symbols=SPY&feed=iex",
+          args.keyId,
+          args.secretKey,
+          controller.signal,
+        );
+        if (res.status === 401 || res.status === 403) {
+          return {
+            ok: false,
+            validated: false,
+            maskedKeyId: null,
+            reason:
+              "Alpaca rejected those keys — check the key ID and secret and try again. Nothing was saved.",
+          };
+        }
+        validated = res.ok;
+      } catch {
+        validated = false;
+      } finally {
+        clearTimeout(timeout);
+      }
+      const db = ctx.db<typeof schema>();
+      const key = await getCryptoKey(ctx);
+      const value = await encryptStr(
+        key,
+        JSON.stringify({ keyId: args.keyId, secretKey: args.secretKey }),
+        settingContext(ALPACA_KEYS_SETTING),
+      );
+      await db
+        .insert(schema.settings)
+        .values({ key: ALPACA_KEYS_SETTING, value })
+        .onConflictDoUpdate({
+          target: schema.settings.key,
+          set: { value },
+        });
+      ctx.invalidateQueries();
+      return {
+        ok: true,
+        validated,
+        maskedKeyId,
+        reason: validated
+          ? null
+          : "Saved. Alpaca couldn't be reached to verify the keys just now — the strip will say if they're rejected.",
+      };
+    },
+  }),
+
+  clearAlpacaKeys: defineAction({
+    description: "Removes the saved Alpaca API keys from this Space; the ticker strip returns to the managed finance feed.",
+    request: z.object({}),
+    response: z.object({ ok: z.literal(true) }),
+    async handler(ctx): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.settings).where(eq(schema.settings.key, ALPACA_KEYS_SETTING));
+      ctx.invalidateQueries();
+      return { ok: true as const };
+    },
+  }),
+
+  addTickerSymbol: defineAction({
+    description: "Adds a ticker symbol to the strip's list (stored server-side in this Space). A symbol already on the list is a no-op success.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({ symbol: z.string().trim().min(1).max(12) }),
+    response: z.object({ ok: z.literal(true), symbols: z.array(z.string()) }),
+    async handler(ctx, args): Promise<{ ok: true; symbols: string[] }> {
+      const symbol = normalizeTickerSymbol(args.symbol);
+      if (!symbol || symbol.length > 12) {
+        throw new Error("Enter a valid ticker symbol, like NVDA or BRK.B.");
+      }
+      const db = ctx.db<typeof schema>();
+      const current = await readTickerSymbols(ctx, db);
+      if (current.includes(symbol)) return { ok: true as const, symbols: current };
+      if (current.length >= TICKER_SYMBOL_MAX) {
+        throw new Error(`The strip is full (${TICKER_SYMBOL_MAX} tickers max). Remove one first.`);
+      }
+      const next = [...current, symbol];
+      await writeTickerSymbols(ctx, db, next);
+      ctx.invalidateQueries();
+      return { ok: true as const, symbols: next };
+    },
+  }),
+
+  removeTickerSymbol: defineAction({
+    description: "Removes a ticker symbol from the strip's list. Refused when it is the last symbol on the list.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({ symbol: z.string().min(1).max(12) }),
+    response: z.object({ ok: z.literal(true), symbols: z.array(z.string()) }),
+    async handler(ctx, args): Promise<{ ok: true; symbols: string[] }> {
+      const symbol = normalizeTickerSymbol(args.symbol);
+      const db = ctx.db<typeof schema>();
+      const current = await readTickerSymbols(ctx, db);
+      const next = current.filter((s) => s !== symbol);
+      if (next.length === current.length) return { ok: true as const, symbols: current };
+      if (next.length === 0) {
+        throw new Error("The strip needs at least one ticker. Add another before removing this one.");
+      }
+      await writeTickerSymbols(ctx, db, next);
+      ctx.invalidateQueries();
+      return { ok: true as const, symbols: next };
+    },
+  }),
+
+  reorderTickerSymbols: defineAction({
+    description: "Saves a new order for the strip's symbol list (the drag-and-drop result). The requested order must be a permutation of the current list — a stale order is refused rather than dropping or inventing symbols.",
+    privileged: [privileged.ensureEncryptionKey],
+    request: z.object({ symbols: z.array(z.string().min(1).max(12)).max(TICKER_SYMBOL_MAX) }),
+    response: z.object({ ok: z.literal(true), symbols: z.array(z.string()) }),
+    async handler(ctx, args): Promise<{ ok: true; symbols: string[] }> {
+      const db = ctx.db<typeof schema>();
+      const current = await readTickerSymbols(ctx, db);
+      const requested = args.symbols.map((s) => normalizeTickerSymbol(s));
+      if (
+        requested.length !== current.length ||
+        new Set(requested).size !== requested.length ||
+        requested.some((s) => !current.includes(s))
+      ) {
+        throw new Error("That order doesn't match the current ticker list. Refresh and try again.");
+      }
+      await writeTickerSymbols(ctx, db, requested);
+      ctx.invalidateQueries();
+      return { ok: true as const, symbols: requested };
+    },
+  }),
+
   getUiFoldState: defineAction({
     description: "Read the generic fold state: the open/closed map for the Spending and Net Worth collapsible pieces not owned by a more specific store (per-month cash-out item lists, the import panels, the reserve settings fold, the Trend anchor note).",
     request: z.object({}),
@@ -17668,6 +18880,7 @@ export const Actions = {
           amountCents: await encryptNum(key, o.amountCents, "monthly_cash_out_items.amount_cents"),
           note: await encryptNullable(key, o.note, "monthly_cash_out_items.note"),
           day: o.day,
+          recurring: o.recurring,
           createdAt: backupMsToDate(o.createdAt),
         });
       }

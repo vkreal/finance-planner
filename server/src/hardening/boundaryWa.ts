@@ -152,14 +152,14 @@ const WA_PRICE_PINS: WaPricePin[] = [
   },
   {
     // The deflated surtax threshold inside a priced year:
-    // 2028 carries the 2026 row forward at 2.5% inflation,
-    // so taxable $963,000 prices 7% to $951,814.40 and 9.9%
-    // past it.
+    // 2028 carries the 2027 row forward at 2.5% inflation,
+    // so the $1,000,000 surtax threshold deflates one step to
+    // $975,609.76 and the full taxable $975,000 prices at 7%.
     id: "wa-py-2028-deflated",
     input: waBaseInput(2028, { residenceState: "WA", ltcg: 1253000 }),
     waGains: 1253000,
-    waTaxableGains: 963000,
-    stateTax: 67734.38,
+    waTaxableGains: 975000,
+    stateTax: 68250,
   },
 ];
 

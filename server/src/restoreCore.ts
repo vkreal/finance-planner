@@ -119,6 +119,13 @@ export const ENCRYPTED_AT_REST_SETTING_KEYS: readonly string[] = [
   // storing it as plaintext until a later save rewrites it.
   "december_projection_v1",
   "roth_ui_state_v1",
+  // The ticker strip's Alpaca key pair and symbol list
+  // (2026-12-10): both writers store them encrypted with
+  // encryptStr under these settings keys, so a restore must
+  // re-encrypt a backup's plaintext values under the destination
+  // key exactly like the blobs above.
+  "alpaca_keys_v1",
+  "ticker_strip_symbols_v1",
 ];
 
 export function isEncryptedAtRestSettingKey(key: string): boolean {
@@ -222,6 +229,11 @@ export const backupMonthlyCashOutItem = z.object({
   // A PRESENT value is validated in preflight against the
   // item's month length, never defaulted or coerced.
   day: z.number().int().default(1),
+  // Added with the cash-out item "Repeats every month" flag:
+  // backups from before it have no such field, so a missing
+  // value restores as 0 (does not repeat) — the same default
+  // the migration gave every existing row.
+  recurring: backupFlagField.default(0),
   createdAt: z.number(),
 });
 export const backupNwAccount = z.object({

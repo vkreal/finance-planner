@@ -84,11 +84,12 @@ export type YearLaw = {
      workYears.ts) reads. Unlike the dollar figures above, these
      are stored in integer cents because the saved job inputs
      they combine with (salary, employer contributions) are
-     cents end to end. Sources: IRS Notice 2024-80 (2025) and
-     Notice 2025-67 / SSA wage-base release (2026) for the
-     deferral / catch-up / §415(c) / wage-base figures; the HSA
-     limits are from Rev. Proc. 2024-25 (2025) and Rev. Proc.
-     2025-19 (2026). ---- */
+     cents end to end. Sources: IRS Notice 2024-80 (2025),
+     Notice 2025-67 / SSA wage-base release (2026), and Notice
+     2026-66 / IR-2026-136 / SSA wage-base release (2027) for
+     the deferral / catch-up / §415(c) / wage-base figures; the
+     HSA limits are from Rev. Proc. 2024-25 (2025), Rev. Proc.
+     2025-19 (2026), and Rev. Proc. 2026-24 (2027). ---- */
   // §402(g) elective deferral limit (401(k)).
   elective401kLimit: number;
   // §414(v) age-50+ catch-up limit.
@@ -132,15 +133,17 @@ export type YearLaw = {
   rothCatchUpWageThreshold: number;
   /* ---- Gift / kiddie-tax figures (ALL IN CENTS) — read only by
      the gift what-if model (server/src/giftModel.ts). Sources:
-     IRS Rev. Proc. 2024-40 (2025) and Rev. Proc. 2025-32 (2026);
-     see DATA-PLAN.md. ---- */
+     IRS Rev. Proc. 2024-40 (2025), Rev. Proc. 2025-32 (2026),
+     and Rev. Proc. 2026-35 (2027); see DATA-PLAN.md. ---- */
   // Gift-tax annual exclusion per donor per recipient
-  // (IRC §2503(b)): $19,000 in both 2025 and 2026.
+  // (IRC §2503(b)): $19,000 in 2025 and 2026; $20,000 in 2027
+  // (Rev. Proc. 2026-35 §3.46).
   giftAnnualExclusionCents: number;
   // Kiddie-tax threshold (IRC §1(g)): a child's net unearned
   // income is unearned income above TWICE the amount in effect
-  // under §63(c)(5)(A) ($1,350 in both 2025 and 2026), so the
-  // threshold is $2,700 in both years.
+  // under §63(c)(5)(A) ($1,350 in 2025 and 2026; $1,400 in
+  // 2027, Rev. Proc. 2026-35 §3.02), so the threshold is
+  // $2,700 in 2025 and 2026 and $2,800 in 2027.
   kiddieTaxThresholdCents: number;
   /* ---- Washington capital-gains excise (T3 build) — RCW
      82.87, priced by waCapitalGainsTax in taxEngine.ts for a
@@ -305,7 +308,8 @@ export type YearLaw = {
      NOT deflate them under carry-forward: they stay
      constant in real terms in today's-dollars pricing.
      Sources: IRC §55(b), (d); IRS Rev. Proc. 2024-40
-     (2025 figures) and Rev. Proc. 2025-32 (2026 figures);
+     (2025 figures), Rev. Proc. 2025-32 (2026 figures), and
+     Rev. Proc. 2026-35 (2027 figures);
      the 2026 phase-out reset — thresholds back to
      $500,000 / $1,000,000 and the phase-out rate doubled
      to 50% — is §70107 of Public Law 119-21 (the One Big
@@ -315,7 +319,8 @@ export type YearLaw = {
      exemption ÷ phase-out rate (2025 MFJ: $1,252,700 +
      $137,000 ÷ 0.25 = $1,800,700, the published figure;
      2026 MFJ: $1,000,000 + $140,200 ÷ 0.50 = $1,280,400,
-     likewise). ---- */
+     likewise; 2027 MFJ: $1,031,900 + $144,700 ÷ 0.50 =
+     $1,321,300, likewise). ---- */
   // The §55(d)(1) exemption amount by filing status.
   // Head of household takes the unmarried-individual
   // amount (§55(d)(1)(B)) — the same figure as single in
@@ -533,7 +538,120 @@ export const TAX_LAW_2026: YearLaw = {
   amtRateHighPct: 28,
 };
 
-export const TAX_LAW_YEARS: YearLaw[] = [TAX_LAW_2025, TAX_LAW_2026];
+export const TAX_LAW_2027: YearLaw = {
+  year: 2027,
+  rates: TAX_RATES,
+  // Rev. Proc. 2026-35 §3.01 (IR-2026-133, Nov. 5, 2026).
+  brackets: {
+    mfj: [25600, 104050, 218250, 416650, 529100, 793650, Infinity],
+    single: [12800, 52025, 109125, 208325, 264550, 661375, Infinity],
+    hoh: [18250, 69650, 109100, 208300, 264550, 661350, Infinity],
+  },
+  // Rev. Proc. 2026-35 §3.15: standard deduction $33,200 MFJ /
+  // $16,600 single / $24,925 HOH; §63(f) aged-or-blind additional
+  // amounts $1,700 married / $2,100 unmarried.
+  standardDeduction: { mfj: 33200, single: 16600, hoh: 24925 },
+  age65Addon: { mfj: 1700, single: 2100, hoh: 2100 },
+  // Rev. Proc. 2026-35 §3.03 (§1(h) maximum zero-rate and
+  // maximum 15%-rate amounts).
+  ltcgZeroTop: { mfj: 102100, single: 51050, hoh: 68350 },
+  ltcg20Floor: { mfj: 633600, single: 563200, hoh: 598400 },
+  niitThreshold: { mfj: 250000, single: 200000, hoh: 200000 },
+  niitRate: 3.8,
+  // CMS fact sheet "2027 Medicare Parts A & B Premiums and
+  // Deductibles" (Nov. 17, 2026): standard Part B premium
+  // $209.40/mo; the tiers price on 2025 MAGI, full Part B
+  // coverage; Part D amounts are the income-related monthly
+  // adjustment amounts.
+  partBStandardMonthly: 209.4,
+  irmaaTiers: [
+    { upToSingle: 112000, upToMfj: 224000, partBTotalMonthly: 209.4, partDSurchargeMonthly: 0 },
+    { upToSingle: 141000, upToMfj: 282000, partBTotalMonthly: 293.1, partDSurchargeMonthly: 15.4 },
+    { upToSingle: 177000, upToMfj: 354000, partBTotalMonthly: 418.8, partDSurchargeMonthly: 39.7 },
+    { upToSingle: 212000, upToMfj: 424000, partBTotalMonthly: 544.4, partDSurchargeMonthly: 64.0 },
+    { upToSingle: 499999, upToMfj: 749999, partBTotalMonthly: 670.0, partDSurchargeMonthly: 88.3 },
+    { upToSingle: Infinity, upToMfj: Infinity, partBTotalMonthly: 711.8, partDSurchargeMonthly: 96.4 },
+  ],
+  // IRS Notice 2026-66 (Nov. 12, 2026): QCD limit $114,000;
+  // §402(g) deferral $25,500; §414(v) catch-ups $8,500 (50+)
+  // and $11,750 (ages 60–63); §415(c) limit $75,000. HSA
+  // limits per Rev. Proc. 2026-24 ($4,500 self-only / $9,000
+  // family; the §223(b)(3) age-55 catch-up stays $1,000).
+  // Social Security wage base $192,300 (SSA 2027 release).
+  qcdLimit: 114000,
+  elective401kLimit: 2550000,
+  catchUp50Limit: 850000,
+  catchUp60to63Limit: 1175000,
+  overall415cLimit: 7500000,
+  hsaLimitSelf: 450000,
+  hsaLimitFamily: 900000,
+  hsaCatchUp55: 100000,
+  ssWageBase: 19230000,
+  payrollSsRatePct: 6.2,
+  payrollMedicareRatePct: 1.45,
+  payrollAdditionalMedicareRatePct: 0.9,
+  payrollAdditionalMedicareThreshold: { mfj: 250000, single: 200000, hoh: 200000 },
+  // §414(v)(7): the wage threshold that applies to 2027
+  // catch-ups is the 2026 wage threshold, $155,000 (Notice
+  // 2026-66).
+  rothCatchUpWageThreshold: 15500000,
+  // Rev. Proc. 2026-35: §2503(b) annual exclusion $20,000
+  // (§3.46); §63(c)(5)(A) amount $1,400 (§3.02), so the
+  // kiddie-tax threshold is $2,800.
+  giftAnnualExclusionCents: 2000000,
+  kiddieTaxThresholdCents: 280000,
+  // WA excise (T3): DOR had published no 2026 or 2027 adjusted
+  // amounts when this build was sourced (checked November
+  // 2026; its published table still runs through 2025), so —
+  // per the field note on YearLaw — the 2025 amounts carry
+  // forward unchanged (today's-dollars convention); the rate
+  // structure and the unindexed $1,000,000 threshold are
+  // statutory and identical in every row.
+  waStandardDeduction: 278000,
+  waRatePct: 7,
+  waAdditionalRatePct: 2.9,
+  waAdditionalThreshold: 1000000,
+  waCharitableThreshold: 278000,
+  waCharitableCap: 111000,
+  // SALT cap (T5): the 2027 row carries the SALT_SCHEDULE's
+  // own 2027 entry — the statute's successive 101% escalation
+  // of the 2026 figures: a $40,804 cap and a $510,050
+  // phase-down start; the $10,000 floor and the 30% rate are
+  // unchanged (§164(b)(7) as amended).
+  saltCap: 40804,
+  saltCapFloor: 10000,
+  saltPhaseOutStart: 510050,
+  saltPhaseOutRatePct: 30,
+  // Education credits (T6): the same §25A figures as the
+  // 2025 and 2026 rows — the statute does not index them
+  // (the Lifetime Learning Credit phase-out stays
+  // $160,000–$180,000 MFJ, Rev. Proc. 2026-35).
+  aotcTier1RatePct: 100,
+  aotcTier1Expenses: 2000,
+  aotcTier2RatePct: 25,
+  aotcTier2Expenses: 2000,
+  aotcRefundablePct: 40,
+  llcRatePct: 20,
+  llcExpenseCap: 10000,
+  eduPhaseOutStart: { mfj: 160000, single: 80000, hoh: 80000 },
+  eduPhaseOutWidth: { mfj: 20000, single: 10000, hoh: 10000 },
+  // AMT (T7): Rev. Proc. 2026-35 §3.11 — exemption $144,700
+  // MFJ / $93,000 unmarried; the OBBBA §70107 reset keeps the
+  // phase-out at 50%, from $1,031,900 MFJ / $515,950
+  // unmarried; the 28% rate applies to the taxable excess
+  // over $252,500 (§55(b)(1)). Internal consistency: complete
+  // phase-out = start + exemption ÷ rate (MFJ $1,031,900 +
+  // $289,400 = $1,321,300, the published figure; unmarried
+  // $515,950 + $186,000 = $701,950, likewise).
+  amtExemption: { mfj: 144700, single: 93000, hoh: 93000 },
+  amtPhaseOutStart: { mfj: 1031900, single: 515950, hoh: 515950 },
+  amtPhaseOutRatePct: 50,
+  amtBreakpoint: 252500,
+  amtRateLowPct: 26,
+  amtRateHighPct: 28,
+};
+
+export const TAX_LAW_YEARS: YearLaw[] = [TAX_LAW_2025, TAX_LAW_2026, TAX_LAW_2027];
 // The oldest published row in the table, derived from the table
 // itself so it can never drift from it: the row lawForYear
 // resolves a year EARLIER than the table to (re-audit round 3

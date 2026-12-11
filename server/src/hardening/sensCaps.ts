@@ -125,10 +125,10 @@ const EXPECTED_BASE_RANKING: StrategyKey[] = [
   "doNothing",
 ];
 const EXPECTED_BASE_COSTS_CENTS: Record<StrategyKey, number> = {
-  fill22: 120026195,
-  fillCliff: 157740466,
-  fill12: 163192598,
-  doNothing: 163454819,
+  fill22: 114223688,
+  fillCliff: 155276240,
+  fill12: 159718968,
+  doNothing: 161225397,
 };
 // (Re-pinned under Engine Review C2, S2 — the bracket walk now
 // prices exact half-cent ties at the exact half-up value

@@ -31,6 +31,7 @@
   --dim: #6b7a70;
   --border: #ddd5c2;
   --accent: #14594c;
+  --on-accent: #ffffff;
   --accent-deep: #0e4a3e;
   --lights-on-orange: #9d4607;
   /* Stripe lines for the True cost vs Cash out chart's lights-on
@@ -42,6 +43,30 @@
   --lights-on-stripes-teal: #083a2f;
   --lights-on-stripes-orange: #843a05;
   --accent-soft: #dcebe4;
+  /* Source-stack fills for the spending charts' bars, in the
+     original teal and orange from before the stacking (restored
+     2026-11-25 after the primary and bright palettes were both
+     rejected): Monthly bills run each bar's own pre-stacking
+     gradient — True cost the teal --accent → --accent-deep, Cash
+     out the orange --warn → --warn-deep — Yearly & periodic sits
+     in the middle in one steel blue shared by both bars, and the
+     Cash out items segment on top is a pale tint of the bar's own
+     hue (teal tint in True cost, orange tint in Cash out), so the
+     same source reads in the bar's family in both bars and a
+     spike from a yearly expense landing shows its blue part at a
+     glance. Each bar's value label and estimate outline take its
+     --series-* colour — the same teal / orange. The one-offs
+     (--one-offs) are the original muted red, distinct from every
+     segment colour they can sit next to. */
+  --source-bills: #14594c;
+  --source-bills-deep: #0e4a3e;
+  --source-bills-cash: #b45309;
+  --source-bills-cash-deep: #8a3c05;
+  --series-true: #14594c;
+  --series-cash: #b45309;
+  --source-yearly: #4682b4;
+  --source-items-teal: #a7cec2;
+  --source-items-orange: #f2cd9e;
   --warn: #b45309;
   --warn-deep: #8a3c05;
   --one-offs: #c23347;
@@ -65,11 +90,21 @@
     --dim: #9aa695;
     --border: #3a4034;
     --accent: #4fc2a8;
+    --on-accent: #052e2b;
     --accent-deep: #379e86;
     --lights-on-orange: #d18732;
     --lights-on-stripes-teal: #2b7f6a;
     --lights-on-stripes-orange: #b06f24;
     --accent-soft: #22392f;
+    --source-bills: #4fc2a8;
+    --source-bills-deep: #379e86;
+    --source-bills-cash: #e8a04c;
+    --source-bills-cash-deep: #c47a24;
+    --series-true: #4fc2a8;
+    --series-cash: #e8a04c;
+    --source-yearly: #5b8def;
+    --source-items-teal: #3e6053;
+    --source-items-orange: #80563f;
     --warn: #e8a04c;
     --warn-deep: #c47a24;
     --one-offs: #e5637a;

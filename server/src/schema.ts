@@ -230,6 +230,17 @@ export const monthlyCashOutItems = sqliteTable("monthly_cash_out_items", {
   // rows were backfilled to 1 by the 0024 migration, the value
   // the column also defaults to for any row written without one.
   day: integer("day").notNull().default(1),
+  // "Repeats every month" flag: 1 when this item recurs monthly.
+  // When the FIRST item is added to a month that has no items yet,
+  // addCashOutItem also copies in every active recurring item —
+  // for each description, the most recent earlier item decides:
+  // if it is flagged recurring, its amount, day (clamped to the
+  // new month's length), and note are copied into the new month
+  // (the copy is itself flagged, so the chain continues); if the
+  // most recent one is not flagged, that description no longer
+  // recurs. A label on the row like keepLightsOn — it never
+  // changes any existing month's amounts; it only seeds new ones.
+  recurring: integer("recurring").notNull().default(0),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

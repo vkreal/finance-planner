@@ -6841,7 +6841,7 @@ export function runDecemberFixtures(): {
     exact(fail, "corrected non-draw MAGI", correctedLikely.nonDrawAcaMagi, 81000);
     near(fail, "corrected headline draw", corrected.headlineDraw, 560);
     exact(fail, "corrected carry-out", correctedLikely.lossCarryOutLtAtHeadline, 0);
-    near(fail, "corrected federal tax at headline", correctedLikely.federalTaxAtHeadline, 3507.2);
+    near(fail, "corrected federal tax at headline", correctedLikely.federalTaxAtHeadline, 3371.2);
     // The same December priced on the full first-year
     // balance the widened gate used to resolve: every
     // error M-3 names, at its settled size.
@@ -7205,8 +7205,8 @@ export function runDecemberFixtures(): {
     // is fully consumed). 2027 pricing leg (MFJ, ages 59/57,
     // other ordinary $100,000, $8,000 LT gain): stale MAGI
     // $98,000, ltcgNet −$2,000, allowance $2,000, federal
-    // tax $7,400; true MAGI $108,000, ltcgNet $8,000,
-    // federal tax $7,640 — MAGI understated by $10,000, the
+    // tax $7,264; true MAGI $108,000, ltcgNet $8,000,
+    // federal tax $7,504 — MAGI understated by $10,000, the
     // full stale balance ($8,000 gain sheltered + $2,000
     // allowance), and the cliff-sized draw overshoots in the
     // non-conservative direction. Education leg, same
@@ -7358,13 +7358,13 @@ export function runDecemberFixtures(): {
     exact(fail, "stale 2027 ltcgNet", stale.pg.ltcgNet, -2000);
     exact(fail, "stale 2027 allowance", stale.pg.capitalLossAllowance, 2000);
     exact(fail, "stale 2027 MAGI", stale.pg.acaMagi, 98000);
-    exact(fail, "stale 2027 federal tax", stale.pg.federalTax, 7400);
+    exact(fail, "stale 2027 federal tax", stale.pg.federalTax, 7264);
     exact(fail, "stale 2027 non-draw MAGI", stale.nonDrawMagi, 98000);
     const fixed = price2027(to2027.carryInCapitalLossLt);
     exact(fail, "fixed 2027 ltcgNet", fixed.pg.ltcgNet, 8000);
     exact(fail, "fixed 2027 allowance", fixed.pg.capitalLossAllowance, 0);
     exact(fail, "fixed 2027 MAGI", fixed.pg.acaMagi, 108000);
-    exact(fail, "fixed 2027 federal tax", fixed.pg.federalTax, 7640);
+    exact(fail, "fixed 2027 federal tax", fixed.pg.federalTax, 7504);
     exact(fail, "fixed 2027 non-draw MAGI", fixed.nonDrawMagi, 108000);
   });
 
@@ -7597,11 +7597,11 @@ export function runDecemberFixtures(): {
     const restored = price2027(back2027.carryInCapitalLossLt);
     exact(fail, "round-tripped 2027 MAGI", restored.acaMagi, 98000);
     exact(fail, "round-tripped 2027 ltcgNet", restored.ltcgNet, -2000);
-    exact(fail, "round-tripped 2027 federal tax", restored.federalTax, 7400);
+    exact(fail, "round-tripped 2027 federal tax", restored.federalTax, 7264);
     const lost = price2027(null);
     exact(fail, "lost-carry-in 2027 MAGI", lost.acaMagi, 108000);
     exact(fail, "lost-carry-in 2027 ltcgNet", lost.ltcgNet, 8000);
-    exact(fail, "lost-carry-in 2027 federal tax", lost.federalTax, 7640);
+    exact(fail, "lost-carry-in 2027 federal tax", lost.federalTax, 7504);
   });
 
   run("dec-stored-carryin-switchback-typed", (fail) => {
@@ -7766,14 +7766,14 @@ export function runDecemberFixtures(): {
     const cleared2028 = price2028(to2028.carryInCapitalLossLt, to2028.educationStudents);
     exact(fail, "cleared 2028 MAGI", cleared2028.acaMagi, 108000);
     exact(fail, "cleared 2028 ltcgNet", cleared2028.ltcgNet, 8000);
-    exact(fail, "cleared 2028 federal tax", cleared2028.federalTax, 7640);
+    exact(fail, "cleared 2028 federal tax", cleared2028.federalTax, 7504);
     const staleCarry2028 = price2028(10000, null);
     exact(fail, "stale-carry-in 2028 MAGI", staleCarry2028.acaMagi, 98000);
     exact(fail, "stale-carry-in 2028 ltcgNet", staleCarry2028.ltcgNet, -2000);
-    exact(fail, "stale-carry-in 2028 federal tax", staleCarry2028.federalTax, 7400);
+    exact(fail, "stale-carry-in 2028 federal tax", staleCarry2028.federalTax, 7264);
     const staleStudents2028 = price2028(null, typedStudents);
     exact(fail, "stale-students 2028 MAGI", staleStudents2028.acaMagi, 108000);
-    exact(fail, "stale-students 2028 federal tax", staleStudents2028.federalTax, 5540);
+    exact(fail, "stale-students 2028 federal tax", staleStudents2028.federalTax, 5404);
     // FLIP BACK TO 2027 (no save landed at 2028): the stored
     // values restore exactly, because the provenance
     // survived the switch away.
@@ -7878,14 +7878,14 @@ export function runDecemberFixtures(): {
       decemberCaseInputs(base2028Draw(null), "likely", projStaleDraw.headlineDraw ?? 0),
     );
     exact(fail, "true 2028 at the wrong draw MAGI", trueAtWrongDraw.acaMagi, 137000);
-    exact(fail, "true 2028 at the wrong draw tax", trueAtWrongDraw.federalTax, 10205);
+    exact(fail, "true 2028 at the wrong draw tax", trueAtWrongDraw.federalTax, 9439);
     if (trueAtWrongDraw.aca.overCliff !== true) fail("the wrong draw must push true 2028 over the cliff");
     exact(fail, "the wrong draw forfeits the benchmark credit", trueAtWrongDraw.aca.credit, 0);
     const trueAtRightDraw = pricePlaygroundYear(
       decemberCaseInputs(base2028Draw(null), "likely", projFixedDraw.headlineDraw ?? 0),
     );
     exact(fail, "true 2028 at the right draw MAGI", trueAtRightDraw.acaMagi, 127000);
-    exact(fail, "true 2028 at the right draw tax", trueAtRightDraw.federalTax, 8120);
+    exact(fail, "true 2028 at the right draw tax", trueAtRightDraw.federalTax, 7984);
     if (trueAtRightDraw.aca.overCliff !== false) fail("the right draw must keep true 2028 under the cliff");
     exact(fail, "the right draw keeps the benchmark credit", trueAtRightDraw.aca.credit, 23350.8);
   });
@@ -10074,8 +10074,12 @@ export function runDecemberFixtures(): {
     // received, primary pre-tax balance $1,000,000.
     // True cash in is $10,000 + the $35,525.69 net RMD +
     // the $36,034.31 headline draw = $81,560; true cash
-    // left $80,927.42. MAGI, the headline draw, and the
-    // tax were already correct and must not move.
+    // left $81,069.42 (re-pinned 2026-11-23 for the 2027
+    // law row, which 2028 now carries: the year's tax
+    // fell $142.00, so cash left rose by the same amount;
+    // MAGI, the headline draw, and cash in are unmoved).
+    // MAGI, the headline draw, and the tax were already
+    // correct and must not move.
     const s = {
       ...defaultDecemberState(2028),
       taxYear: 2028,
@@ -10095,7 +10099,7 @@ export function runDecemberFixtures(): {
     const likely = r.cases[1]!;
     near(fail, "magi unchanged", likely.magiAtHeadline, 81560);
     near(fail, "cash in counts the RMD once", likely.cashInAtHeadline, 81560);
-    near(fail, "cash left no longer overstated", likely.cashLeftAtHeadline, 80927.42);
+    near(fail, "cash left no longer overstated", likely.cashLeftAtHeadline, 81069.42);
   });
 
   run("dec-finding3-carry-in-prior-year", (fail) => {

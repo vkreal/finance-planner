@@ -38,7 +38,7 @@
 //   blendedVol(s) = s/100*18 + (1-s/100)*6,
 //   end-age fallback `raw.endAge ?? 95`, guardrails defaults 120/80/10,
 //   phased defaults 75/1.
-// - server/src/taxLaw.ts: TAX_LAW_YEARS = [2025, 2026].
+// - server/src/taxLaw.ts: TAX_LAW_YEARS = [2025, 2026, 2027].
 // - server/src/taxEngine.ts: untracked / new taxable money lands at
 //   100% basis (blank-basis path — no gains on draws).
 

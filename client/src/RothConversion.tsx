@@ -9546,7 +9546,7 @@ export function RothConversion({
               changed: changedFields.itemizedMortgage,
             })}
             {moneyField("State and local taxes paid", itemizedSalt, setItemizedSalt, {
-              hint: "Itemized deductions: state and local taxes PAID for the year (property tax, state income or sales tax). This component is capped on its own at the year's SALT cap ($40,000 in the 2025 table, $40,400 in the 2026 table, reduced for very high incomes) before the itemized total is compared with the standard deduction. Blank = $0.",
+              hint: "Itemized deductions: state and local taxes PAID for the year (property tax, state income or sales tax). This component is capped on its own at the year's SALT cap ($40,000 in the 2025 table, $40,400 in the 2026 table, $40,804 in the 2027 table, reduced for very high incomes) before the itemized total is compared with the standard deduction. Blank = $0.",
               changed: changedFields.itemizedSalt,
             })}
             {moneyField("Charitable contributions", itemizedCharitable, setItemizedCharitable, {
@@ -14943,13 +14943,16 @@ export function RothConversion({
         <p className="mt-3 text-xs text-[var(--dim)]">
           Tax-law figures: 2025 — IRS Rev. Proc. 2024-40 and the One Big Beautiful
           Bill Act (standard deduction as amended by the Act; brackets per the Rev.
-          Proc.; senior deduction per the Act); 2026 — IRS Rev. Proc. 2025-32. IRMAA premium tiers — Centers for Medicare &amp;
-          Medicaid Services, November 2025 release for 2026 premiums. ACA
-          applicable-percentage table — IRS Rev. Proc. 2025-25; poverty guidelines —
+          Proc.; senior deduction per the Act); 2026 — IRS Rev. Proc. 2025-32;
+          2027 — IRS Rev. Proc. 2026-35. IRMAA premium tiers — Centers for Medicare &amp;
+          Medicaid Services, November 2025 release for 2026 premiums and November
+          2026 release for 2027 premiums. ACA
+          applicable-percentage tables — IRS Rev. Proc. 2025-25 (2026) and Rev.
+          Proc. 2026-26 (2027); poverty guidelines —
           U.S. Department of Health &amp; Human Services (the prior year's guidelines
           set each coverage year). RMD divisors — IRS Publication 590-B (Uniform
           Lifetime and Joint Life and Last Survivor tables); RMD ages per SECURE 2.0.
-          Years past 2026 reuse the 2026 law under the today's-dollars convention
+          Years past 2027 reuse the 2027 law under the today's-dollars convention
           above. Full citations are kept with the app's data plan.
         </p>
         </>

@@ -1125,7 +1125,7 @@ export const ROTH_COMPARE_EXAMPLE = {
     baselineName: "Seeded plan as-is",
     // Engine Review C9, Build 3 (W4-GAP-1): the crowned winners
     // — the two scenarios tie exactly on net cost
-    // (194,504,904 cents each), so the cost winner is the one
+    // (185,572,292 cents each), so the cost winner is the one
     // with the higher ending wealth; both scenarios are valid,
     // so the crown is qualified and nothing is excluded.
     winnerByNetCost: "Seeded plan as-is",
@@ -1138,12 +1138,12 @@ export const ROTH_COMPARE_EXAMPLE = {
         name: "Seeded plan as-is",
         strategyDescription:
           "Retire at 57 · Fill to the top of the 12% bracket · Convert ages 57–74 · Draw order Taxable → Pre-tax → Roth",
-        netCostCents: 194504904,
-        totalTaxCents: 108376285,
-        federalTaxCents: 108376285,
+        netCostCents: 185572292,
+        totalTaxCents: 103290192,
+        federalTaxCents: 103290192,
         stateTaxCents: 0,
         penaltyCents: 0,
-        irmaaCents: 6693120,
+        irmaaCents: 5258400,
         acaCreditCents: 0,
         // Engine Review 6: no premium year lacks a lookback
         // (the march prices every lookback year itself) and
@@ -1187,14 +1187,14 @@ export const ROTH_COMPARE_EXAMPLE = {
           reasons: [],
         },
         educationRefundableCents: 0,
-        terminalCents: 79435499,
+        terminalCents: 77023700,
         ssCollectedCents: 139200000,
         unpaidTaxCents: 0,
-        endingPretaxCents: 330981245,
-        endingRothCents: 1924336965,
-        endingTaxableCents: 1601394776,
+        endingPretaxCents: 320932082,
+        endingRothCents: 1968152712,
+        endingTaxableCents: 1576124235,
         endingHsaCents: 136147480,
-        endingAfterTaxWealthCents: 3913424968,
+        endingAfterTaxWealthCents: 3924332810,
         deltaNetCostCents: 0,
         deltaAcaCreditCents: 0,
         deltaEducationRefundableCents: 0,
@@ -1203,12 +1203,12 @@ export const ROTH_COMPARE_EXAMPLE = {
         name: "Retire at 56",
         strategyDescription:
           "Retire at 56 · Fill to the top of the 12% bracket · Convert ages 57–74 · Draw order Taxable → Pre-tax → Roth",
-        netCostCents: 194504904,
-        totalTaxCents: 108376285,
-        federalTaxCents: 108376285,
+        netCostCents: 185572292,
+        totalTaxCents: 103290192,
+        federalTaxCents: 103290192,
         stateTaxCents: 0,
         penaltyCents: 0,
-        irmaaCents: 6693120,
+        irmaaCents: 5258400,
         acaCreditCents: 0,
         // Engine Review 6: no premium year lacks a lookback
         // (the march prices every lookback year itself) and
@@ -1248,14 +1248,14 @@ export const ROTH_COMPARE_EXAMPLE = {
           reasons: [],
         },
         educationRefundableCents: 0,
-        terminalCents: 79435499,
+        terminalCents: 77023700,
         ssCollectedCents: 139200000,
         unpaidTaxCents: 0,
-        endingPretaxCents: 330981245,
-        endingRothCents: 1924336965,
-        endingTaxableCents: 1461014433,
+        endingPretaxCents: 320932082,
+        endingRothCents: 1968152712,
+        endingTaxableCents: 1435743892,
         endingHsaCents: 136147480,
-        endingAfterTaxWealthCents: 3773044624,
+        endingAfterTaxWealthCents: 3783952466,
         deltaNetCostCents: 0,
         deltaAcaCreditCents: 0,
         deltaEducationRefundableCents: 0,

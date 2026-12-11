@@ -270,15 +270,15 @@ const EXPECTED_MIN_COSTS_CENTS: {
   return: Record<number, number>;
   heir: Record<number, number>;
 } = {
-  return: { 4: 49428049, 5: 57718725, 6: 70086683 },
-  heir: { 0: 57718725, 22: 57718725, 32: 57718725 },
+  return: { 4: 48085452, 5: 55822142, 6: 68726669 },
+  heir: { 0: 55822142, 22: 55822142, 32: 55822142 },
 };
 const MUTATED_WINNER_COSTS_CENTS: {
   return: Record<number, number>;
   heir: Record<number, number>;
 } = {
-  return: { 4: 50608883, 5: 58604244, 6: 69966065 },
-  heir: { 0: 58604244, 22: 58604244, 32: 58604244 },
+  return: { 4: 48769368, 5: 57091286, 6: 69117508 },
+  heir: { 0: 57091286, 22: 57091286, 32: 57091286 },
 };
 
 /* The round-12 reviewer's mutation value for the reported
